@@ -43,7 +43,7 @@ END_TYPE
 
 
 FUNCTION "FC_WordsToReal" : REAL
-{ S7_Optimized_Access := 'TRUE' }
+{ S7_Optimized_Access := 'FALSE' }
 VERSION : 0.1
    VAR_INPUT
       HiWord : WORD;
@@ -51,10 +51,11 @@ VERSION : 0.1
    END_VAR
    VAR_TEMP
       dwTmp : DWORD;
+      realOverlay AT dwTmp : REAL;
    END_VAR
 BEGIN
    dwTmp := SHL(IN := WORD_TO_DWORD(HiWord), N := 16) OR WORD_TO_DWORD(LoWord);
-   "FC_WordsToReal" := DWORD_TO_REAL(dwTmp);
+   "FC_WordsToReal" := realOverlay;
 END_FUNCTION
 
 

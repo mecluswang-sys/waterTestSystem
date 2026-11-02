@@ -1,0 +1,371 @@
+(************************************************************)
+(* WaterTestSystem - Dual VFD PID and RS485 remote I/O       *)
+(* TIA Portal V20 import source                              *)
+(*                                                           *)
+(* Flow VFD: remote I/O AO channel 1, register 16#0070       *)
+(* Pressure VFD: remote I/O AO channel 2, register 16#0072   *)
+(* AO values: 0..20 mA, two registers per IEEE-754 REAL      *)
+(* Device example uses low WORD first (5.0 = 0000, 40A0).    *)
+(*                                                           *)
+(* The existing Modbus scheduler must serialize this write  *)
+(* with sensor polling and return this block's write status. *)
+(************************************************************)
+
+TYPE "UDT_WTS_PID_Channel"
+VERSION : 0.1
+   STRUCT
+      Setpoint       : REAL;
+      Kp             : REAL;
+      Ti_s           : REAL;  // 0 disables integral action
+      Td_s           : REAL;  // 0 disables derivative action
+      Bias_mA        : REAL;
+      Min_mA         : REAL;
+      Max_mA         : REAL;
+      ReverseActing  : BOOL;  // FALSE: PV below setpoint increases output
+   END_STRUCT;
+END_TYPE
+
+
+TYPE "UDT_WTS_DualVFD_Config"
+VERSION : 0.1
+   STRUCT
+      AutoEnable       : BOOL;
+      FlowRunRequest   : BOOL;
+      PressureRunRequest : BOOL;
+      CycleTime_s      : REAL; // Must match the cyclic caller's period
+      AOUpdatePeriod_s : REAL;
+      WriteTimeout_s   : REAL;
+      Flow             : "UDT_WTS_PID_Channel";
+      Pressure         : "UDT_WTS_PID_Channel";
+   END_STRUCT;
+END_TYPE
+
+
+TYPE "UDT_WTS_DualVFD_Status"
+VERSION : 0.1
+   STRUCT
+      FlowRunDO       : BOOL;
+      PressureRunDO   : BOOL;
+      FlowActive      : BOOL;
+      PressureActive  : BOOL;
+      WritePending    : BOOL;
+      WriteInitialized : BOOL;
+      WriteFault      : BOOL;
+      FlowOutputReady : BOOL;
+      PressureOutputReady : BOOL;
+      FlowOutput_mA   : REAL;
+      PressureOutput_mA : REAL;
+   END_STRUCT;
+END_TYPE
+
+
+TYPE "UDT_WTS_DualVFD_Data"
+VERSION : 0.1
+   STRUCT
+      Config : "UDT_WTS_DualVFD_Config";
+      Status : "UDT_WTS_DualVFD_Status";
+   END_STRUCT;
+END_TYPE
+
+
+DATA_BLOCK "DB_WTS_DualVFD"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_DualVFD_Data";
+   END_VAR
+BEGIN
+   Data.Config.AutoEnable := FALSE;
+   Data.Config.FlowRunRequest := FALSE;
+   Data.Config.PressureRunRequest := FALSE;
+   Data.Config.CycleTime_s := 0.1;
+   Data.Config.AOUpdatePeriod_s := 0.5;
+   Data.Config.WriteTimeout_s := 1.0;
+
+   Data.Config.Flow.Setpoint := 0.0;
+   Data.Config.Flow.Kp := 0.0;
+   Data.Config.Flow.Ti_s := 0.0;
+   Data.Config.Flow.Td_s := 0.0;
+   Data.Config.Flow.Bias_mA := 0.0;
+   Data.Config.Flow.Min_mA := 0.0;
+   Data.Config.Flow.Max_mA := 20.0;
+   Data.Config.Flow.ReverseActing := FALSE;
+
+   Data.Config.Pressure.Setpoint := 0.0;
+   Data.Config.Pressure.Kp := 0.0;
+   Data.Config.Pressure.Ti_s := 0.0;
+   Data.Config.Pressure.Td_s := 0.0;
+   Data.Config.Pressure.Bias_mA := 0.0;
+   Data.Config.Pressure.Min_mA := 0.0;
+   Data.Config.Pressure.Max_mA := 20.0;
+   Data.Config.Pressure.ReverseActing := FALSE;
+END_DATA_BLOCK
+
+
+FUNCTION "FC_WTS_RealToLoHiWords" : VOID
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT
+      Value : REAL;
+   END_VAR
+   VAR_OUTPUT
+      LoWord : WORD;
+      HiWord : WORD;
+   END_VAR
+   VAR_TEMP
+      Bits : DWORD;
+      RealOverlay AT Bits : REAL;
+   END_VAR
+BEGIN
+   RealOverlay := Value;
+   LoWord := DWORD_TO_WORD(Bits);
+   HiWord := DWORD_TO_WORD(SHR(IN := Bits, N := 16));
+END_FUNCTION
+
+
+FUNCTION_BLOCK "FB_WTS_PID_Channel"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Enable       : BOOL;
+      PVValid      : BOOL;
+      PV           : REAL;
+      CycleTime_s  : REAL;
+   END_VAR
+   VAR_IN_OUT
+      Settings : "UDT_WTS_PID_Channel";
+   END_VAR
+   VAR_OUTPUT
+      Active    : BOOL;
+      Output_mA : REAL;
+   END_VAR
+   VAR
+      Integral      : REAL := 0.0;
+      PreviousPV    : REAL := 0.0;
+      WasActive     : BOOL := FALSE;
+   END_VAR
+   VAR_TEMP
+      Direction     : REAL;
+      ErrorValue    : REAL;
+      PTerm         : REAL;
+      DTerm         : REAL;
+      Candidate     : REAL;
+      ConfigValid   : BOOL;
+   END_VAR
+BEGIN
+   Active := FALSE;
+   Output_mA := 0.0;
+
+   ConfigValid :=
+      (CycleTime_s > 0.0) AND
+      (Settings.Kp >= 0.0) AND
+      (Settings.Ti_s >= 0.0) AND
+      (Settings.Td_s >= 0.0) AND
+      (Settings.Min_mA >= 0.0) AND
+      (Settings.Max_mA <= 20.0) AND
+      (Settings.Min_mA <= Settings.Max_mA) AND
+      (Settings.Bias_mA >= 0.0) AND
+      (Settings.Bias_mA <= 20.0);
+
+   IF NOT Enable OR NOT PVValid OR NOT ConfigValid THEN
+      Integral := 0.0;
+      PreviousPV := PV;
+      WasActive := FALSE;
+   ELSE
+      Active := TRUE;
+      Direction := 1.0;
+      IF Settings.ReverseActing THEN
+         Direction := -1.0;
+      END_IF;
+      ErrorValue := Direction * (Settings.Setpoint - PV);
+
+      IF NOT WasActive THEN
+         Integral := 0.0;
+         PreviousPV := PV;
+      END_IF;
+
+      PTerm := Settings.Kp * ErrorValue;
+      DTerm := 0.0;
+      IF (Settings.Td_s > 0.0) AND WasActive THEN
+         DTerm := -Direction * Settings.Kp * Settings.Td_s *
+                  (PV - PreviousPV) / CycleTime_s;
+      END_IF;
+
+      Candidate := Settings.Bias_mA + PTerm + Integral + DTerm;
+      IF (Settings.Ti_s > 0.0) AND (Settings.Kp > 0.0) THEN
+         IF NOT (((Candidate > Settings.Max_mA) AND (ErrorValue > 0.0)) OR
+                 ((Candidate < Settings.Min_mA) AND (ErrorValue < 0.0))) THEN
+            Integral := Integral +
+                       (Settings.Kp / Settings.Ti_s) *
+                       ErrorValue * CycleTime_s;
+         END_IF;
+      END_IF;
+
+      Candidate := Settings.Bias_mA + PTerm + Integral + DTerm;
+      IF Candidate > Settings.Max_mA THEN
+         Candidate := Settings.Max_mA;
+      ELSIF Candidate < Settings.Min_mA THEN
+         Candidate := Settings.Min_mA;
+      END_IF;
+      Output_mA := Candidate;
+      PreviousPV := PV;
+      WasActive := TRUE;
+   END_IF;
+END_FUNCTION_BLOCK
+
+
+FUNCTION_BLOCK "FB_WTS_DualVFD_Control"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      FlowPV             : REAL; // m^3/h; caller supplies scaled engineering value
+      FlowPVValid        : BOOL;
+      PressurePV         : REAL; // Same engineering unit as pressure setpoint
+      PressurePVValid    : BOOL;
+      EmergencyStopHealthy : BOOL;
+      RemoteIOReady      : BOOL;
+      WriteBusy          : BOOL;
+      WriteDone          : BOOL; // Completion of this AO write only
+      WriteError         : BOOL; // Error of this AO write only
+   END_VAR
+   VAR_IN_OUT
+      Db : "UDT_WTS_DualVFD_Data";
+   END_VAR
+   VAR_OUTPUT
+      FlowRunDO       : BOOL; // Wire to the flow VFD's PLC DO -> VFD DI
+      PressureRunDO   : BOOL; // Wire to the pressure VFD's PLC DO -> VFD DI
+      AOWriteReq      : BOOL; // One-scan request to existing Modbus scheduler
+      AODeviceAddress : USINT;
+      AOStartAddress  : UINT;
+      AOWordCount     : UINT;
+      AORegisters     : ARRAY[0..3] OF WORD;
+   END_VAR
+   VAR
+      FlowPID          : "FB_WTS_PID_Channel";
+      PressurePID      : "FB_WTS_PID_Channel";
+      UpdateElapsed_s  : REAL := 0.0;
+      WriteElapsed_s   : REAL := 0.0;
+      FlowLow          : WORD;
+      FlowHigh         : WORD;
+      PressureLow      : WORD;
+      PressureHigh     : WORD;
+      PendingFlowActive : BOOL;
+      PendingPressureActive : BOOL;
+   END_VAR
+   VAR_TEMP
+      BaseEnable       : BOOL;
+      FlowPIDEnable    : BOOL;
+      PressurePIDEnable : BOOL;
+      FlowPIDActive    : BOOL;
+      PressurePIDActive : BOOL;
+      FlowDemand_mA    : REAL;
+      PressureDemand_mA : REAL;
+      PeriodValid      : BOOL;
+   END_VAR
+BEGIN
+   AOWriteReq := FALSE;
+   AODeviceAddress := 99;
+   AOStartAddress := 16#0070;
+   AOWordCount := 4;
+
+   PeriodValid := (Db.Config.CycleTime_s > 0.0) AND
+                  (Db.Config.AOUpdatePeriod_s > 0.0) AND
+                  (Db.Config.WriteTimeout_s > 0.0);
+
+   IF Db.Status.WritePending THEN
+      WriteElapsed_s := WriteElapsed_s + Db.Config.CycleTime_s;
+      IF WriteDone THEN
+         Db.Status.WritePending := FALSE;
+         Db.Status.WriteInitialized := TRUE;
+         Db.Status.WriteFault := FALSE;
+         Db.Status.FlowOutputReady := PendingFlowActive;
+         Db.Status.PressureOutputReady := PendingPressureActive;
+         WriteElapsed_s := 0.0;
+      ELSIF WriteError OR
+            ((Db.Config.WriteTimeout_s > 0.0) AND
+             (WriteElapsed_s >= Db.Config.WriteTimeout_s)) THEN
+         Db.Status.WritePending := FALSE;
+         Db.Status.WriteFault := TRUE;
+         Db.Status.FlowOutputReady := FALSE;
+         Db.Status.PressureOutputReady := FALSE;
+         WriteElapsed_s := 0.0;
+      END_IF;
+   END_IF;
+
+   BaseEnable := Db.Config.AutoEnable AND EmergencyStopHealthy AND
+                 RemoteIOReady AND PeriodValid AND NOT Db.Status.WriteFault;
+   FlowPIDEnable := BaseEnable AND Db.Config.FlowRunRequest AND FlowPVValid;
+   PressurePIDEnable := BaseEnable AND Db.Config.PressureRunRequest AND
+                        PressurePVValid;
+
+   FlowPID(
+      Enable := FlowPIDEnable,
+      PVValid := FlowPVValid,
+      PV := FlowPV,
+      CycleTime_s := Db.Config.CycleTime_s,
+      Settings := Db.Config.Flow,
+      Active => FlowPIDActive,
+      Output_mA => FlowDemand_mA);
+
+   PressurePID(
+      Enable := PressurePIDEnable,
+      PVValid := PressurePVValid,
+      PV := PressurePV,
+      CycleTime_s := Db.Config.CycleTime_s,
+      Settings := Db.Config.Pressure,
+      Active => PressurePIDActive,
+      Output_mA => PressureDemand_mA);
+
+   Db.Status.FlowActive := FlowPIDActive;
+   Db.Status.PressureActive := PressurePIDActive;
+   Db.Status.FlowOutput_mA := FlowDemand_mA;
+   Db.Status.PressureOutput_mA := PressureDemand_mA;
+
+   IF NOT FlowPIDActive THEN
+      FlowDemand_mA := 0.0;
+   END_IF;
+   IF NOT PressurePIDActive THEN
+      PressureDemand_mA := 0.0;
+   END_IF;
+
+   IF NOT FlowPIDActive THEN
+      Db.Status.FlowOutputReady := FALSE;
+   END_IF;
+   IF NOT PressurePIDActive THEN
+      Db.Status.PressureOutputReady := FALSE;
+   END_IF;
+
+   FlowRunDO := BaseEnable AND Db.Status.FlowOutputReady AND
+                NOT Db.Status.WriteFault AND FlowPIDActive;
+   PressureRunDO := BaseEnable AND Db.Status.PressureOutputReady AND
+                    NOT Db.Status.WriteFault AND PressurePIDActive;
+   Db.Status.FlowRunDO := FlowRunDO;
+   Db.Status.PressureRunDO := PressureRunDO;
+
+   IF PeriodValid AND NOT Db.Status.WritePending AND NOT WriteBusy THEN
+      UpdateElapsed_s := UpdateElapsed_s + Db.Config.CycleTime_s;
+      IF (UpdateElapsed_s >= Db.Config.AOUpdatePeriod_s) OR
+         (FlowPIDActive AND NOT Db.Status.FlowOutputReady) OR
+         (PressurePIDActive AND NOT Db.Status.PressureOutputReady) THEN
+         "FC_WTS_RealToLoHiWords"(
+            Value := FlowDemand_mA,
+            LoWord => FlowLow,
+            HiWord => FlowHigh);
+         "FC_WTS_RealToLoHiWords"(
+            Value := PressureDemand_mA,
+            LoWord => PressureLow,
+            HiWord => PressureHigh);
+
+         AORegisters[0] := FlowLow;
+         AORegisters[1] := FlowHigh;
+         AORegisters[2] := PressureLow;
+         AORegisters[3] := PressureHigh;
+         PendingFlowActive := FlowPIDActive;
+         PendingPressureActive := PressurePIDActive;
+         AOWriteReq := TRUE;
+         Db.Status.WritePending := TRUE;
+         UpdateElapsed_s := 0.0;
+         WriteElapsed_s := 0.0;
+      END_IF;
+   END_IF;
+END_FUNCTION_BLOCK
