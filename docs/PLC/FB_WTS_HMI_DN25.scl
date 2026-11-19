@@ -1,0 +1,312 @@
+﻿TYPE "UDT_WTS_SR40_ValveControl"
+VERSION : 0.1
+   STRUCT
+      Command : Array[1..15] of USInt;
+      MoveTimeout : Array[1..15] of Time;
+      ResetFault : Array[1..15] of Bool;
+      OpenOutput : Array[1..15] of Bool;
+      CloseOutput : Array[1..15] of Bool;
+      Busy : Array[1..15] of Bool;
+      Done : Array[1..15] of Bool;
+      FaultCode : Array[1..15] of USInt;
+      DigitalCommand : Array[0..3] of Byte;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_SR40_ValveFeedback"
+VERSION : 0.1
+   STRUCT
+      SR40Ready : Bool;
+      ValveOpenLimit : Array[1..15] of Bool;
+      ValveCloseLimit : Array[1..15] of Bool;
+      ValveState : Array[1..15] of USInt;
+      ValveDataValid : Array[1..15] of Bool;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_RegValveAnalogIO"
+VERSION : 0.1
+   STRUCT
+      AOEnable : Bool;
+      ValveGroup : Array[0..6] of USInt;
+      AO_Command_mA : Array[0..3] of Real;
+      AO_RawAt4mA : Array[0..3] of Int;
+      AO_RawAt20mA : Array[0..3] of Int;
+      AO_RawOut : Array[0..3] of Int;
+      AO_Valid : Array[0..3] of Bool;
+      SR40_AO_Command_mA : Array[0..2] of Real;
+      SR40_AO_CommandValid : Array[0..2] of Bool;
+      SR40_AO_UpdatePermit : Bool;
+      AI_RawIn : Array[0..6] of Int;
+      AI_RawAt4mA : Array[0..6] of Int;
+      AI_RawAt20mA : Array[0..6] of Int;
+      AI_Current_mA : Array[0..6] of Real;
+      AI_Position_pct : Array[0..6] of Real;
+      AI_Valid : Array[0..6] of Bool;
+      SR40_AO_Available : Bool;
+      SR40_AO_RawAt4mA : Array[0..2] of Int;
+      SR40_AO_RawAt20mA : Array[0..2] of Int;
+      SR40_AO_RawOut : Array[0..2] of Int;
+      AO_UsePercent : Array[0..6] of Bool;
+      AO_Command_pct : Array[0..6] of Real;
+   END_STRUCT;
+
+END_TYPE
+
+DATA_BLOCK "DB_WTS_HMI_DN25"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      InterfaceVersion : UInt;
+      ClientVersion : UInt;
+      RequestSeq : UDInt;
+      Operation : USInt;
+      BallIndex : USInt;
+      BallTarget : USInt;
+      RegIndex : USInt;
+      Setpoint_pct : Real;
+      AckSeq : UDInt;
+      ResultCode : USInt;
+      Busy : Bool;
+      ManualAvailable : Bool;
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_SR40_ValveControl"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_SR40_ValveControl";
+   END_STRUCT;
+
+
+BEGIN
+	Data.MoveTimeout[1] := T#40s;
+	Data.MoveTimeout[2] := T#40s;
+	Data.MoveTimeout[3] := T#40s;
+	Data.MoveTimeout[4] := T#40s;
+	Data.MoveTimeout[5] := T#40s;
+	Data.MoveTimeout[6] := T#40s;
+	Data.MoveTimeout[7] := T#40s;
+	Data.MoveTimeout[8] := T#40s;
+	Data.MoveTimeout[9] := T#40s;
+	Data.MoveTimeout[10] := T#40s;
+	Data.MoveTimeout[11] := T#40s;
+	Data.MoveTimeout[12] := T#40s;
+	Data.MoveTimeout[13] := T#40s;
+	Data.MoveTimeout[14] := T#40s;
+	Data.MoveTimeout[15] := T#40s;
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_SR40_ValveFeedback"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_SR40_ValveFeedback";
+      DigitalStatus : Array[0..6] of Byte;
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_RegValveAnalogIO"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_RegValveAnalogIO";
+   END_STRUCT;
+
+
+BEGIN
+   Data.ValveGroup[1] := 1;
+   Data.ValveGroup[2] := 1;
+   Data.ValveGroup[3] := 2;
+   Data.ValveGroup[4] := 2;
+   Data.ValveGroup[5] := 3;
+   Data.ValveGroup[6] := 3;
+   Data.AO_Command_mA[0] := 4.0;
+   Data.AO_Command_mA[1] := 4.0;
+   Data.AO_Command_mA[2] := 4.0;
+   Data.AO_Command_mA[3] := 4.0;
+   Data.AO_RawAt4mA[0] := 5530;
+   Data.AO_RawAt4mA[1] := 5530;
+   Data.AO_RawAt4mA[2] := 5530;
+   Data.AO_RawAt4mA[3] := 5530;
+   Data.AO_RawAt20mA[0] := 27648;
+   Data.AO_RawAt20mA[1] := 27648;
+   Data.AO_RawAt20mA[2] := 27648;
+   Data.AO_RawAt20mA[3] := 27648;
+   Data.SR40_AO_Command_mA[0] := 4.0;
+   Data.SR40_AO_Command_mA[1] := 4.0;
+   Data.SR40_AO_Command_mA[2] := 4.0;
+
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_HMI_DN25"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      ManualPermit : Bool;
+   END_VAR
+
+   VAR 
+      Initialized : Bool;
+      PreviousPermit : Bool;
+      LastSeq : UDInt;
+      Pending : Bool;
+      PendingIndex : Int;
+      PendingTarget : USInt;
+      ResetPulse : Bool;
+   END_VAR
+
+   VAR_TEMP 
+      Index : Int;
+      BallIndex : Int;
+      RegIndex : Int;
+      Target : USInt;
+      Setpoint : Real;
+      PreviousAck : UDInt;
+   END_VAR
+
+
+BEGIN
+	    "DB_WTS_HMI_DN25".InterfaceVersion := 1;
+	    "DB_WTS_HMI_DN25".ManualAvailable := #ManualPermit AND
+	    ("DB_WTS_HMI_DN25".ClientVersion = 1);
+	    
+	    IF NOT #Initialized OR NOT #ManualPermit OR NOT #PreviousPermit OR
+	        ("DB_WTS_HMI_DN25".ClientVersion <> 1) THEN
+	        IF #ManualPermit OR #PreviousPermit THEN
+	            FOR #Index := 6 TO 8 DO
+	                "DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;
+	                "DB_WTS_SR40_ValveControl".Data.ResetFault[#Index] := FALSE;
+	            END_FOR;
+	        END_IF;
+	        #LastSeq := "DB_WTS_HMI_DN25".RequestSeq;
+	        "DB_WTS_HMI_DN25".AckSeq := #LastSeq;
+	        "DB_WTS_HMI_DN25".ResultCode := 1;
+	        IF "DB_WTS_HMI_DN25".ClientVersion <> 1 THEN
+	            "DB_WTS_HMI_DN25".ResultCode := 5;
+	        END_IF;
+	        "DB_WTS_HMI_DN25".Busy := FALSE;
+	        #Pending := FALSE;
+	        #ResetPulse := FALSE;
+	        #Initialized := TRUE;
+	        #PreviousPermit := "DB_WTS_HMI_DN25".ManualAvailable;
+	        RETURN;
+	    END_IF;
+	    
+	    FOR #Index := 6 TO 8 DO
+	        "DB_WTS_SR40_ValveControl".Data.ResetFault[#Index] := FALSE;
+	    END_FOR;
+	    
+	    IF #ResetPulse THEN
+	        #ResetPulse := FALSE;
+	        RETURN;
+	    END_IF;
+	    
+	    IF #Pending THEN
+	        #Pending := FALSE;
+	        "DB_WTS_HMI_DN25".Busy := FALSE;
+	        "DB_WTS_HMI_DN25".AckSeq := #LastSeq;
+			IF "DB_WTS_SR40_ValveFeedback".Data.SR40Ready AND
+	            "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#PendingIndex] AND
+	            ("DB_WTS_SR40_ValveControl".Data.MoveTimeout[#PendingIndex] > T#0ms) AND
+	            ("DB_WTS_SR40_ValveControl".Data.FaultCode[#PendingIndex] = 0) THEN
+	            "DB_WTS_SR40_ValveControl".Data.Command[#PendingIndex] := #PendingTarget;
+	            "DB_WTS_HMI_DN25".ResultCode := 0;
+	        ELSE
+	            "DB_WTS_SR40_ValveControl".Data.Command[#PendingIndex] := 0;
+	            "DB_WTS_HMI_DN25".ResultCode := 3;
+	        END_IF;
+	        RETURN;
+	    END_IF;
+	    
+	    IF "DB_WTS_HMI_DN25".RequestSeq = #LastSeq THEN
+	        RETURN;
+	    END_IF;
+	    #LastSeq := "DB_WTS_HMI_DN25".RequestSeq;
+	    #PreviousAck := "DB_WTS_HMI_DN25".AckSeq;
+	    "DB_WTS_HMI_DN25".AckSeq := #LastSeq;
+	    "DB_WTS_HMI_DN25".ResultCode := 2;
+	    "DB_WTS_HMI_DN25".Busy := FALSE;
+	    
+	    CASE "DB_WTS_HMI_DN25".Operation OF
+	        1, 2:
+	            IF ("DB_WTS_HMI_DN25".BallIndex < 1) OR
+	                ("DB_WTS_HMI_DN25".BallIndex > 3) THEN
+	                RETURN;
+	            END_IF;
+	            #BallIndex := USINT_TO_INT("DB_WTS_HMI_DN25".BallIndex) + 5;
+	            #Target := "DB_WTS_HMI_DN25".BallTarget;
+	            
+	            IF "DB_WTS_HMI_DN25".Operation = 2 THEN
+	                IF "DB_WTS_SR40_ValveControl".Data.Busy[#BallIndex] THEN
+	                    "DB_WTS_HMI_DN25".ResultCode := 4;
+	                    RETURN;
+	                END_IF;
+					IF NOT "DB_WTS_SR40_ValveFeedback".Data.SR40Ready OR
+	                    NOT "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#BallIndex] OR
+	                    ("DB_WTS_SR40_ValveControl".Data.MoveTimeout[#BallIndex] <= T#0ms) THEN
+	                    "DB_WTS_HMI_DN25".ResultCode := 3;
+	                    RETURN;
+	                END_IF;
+	                "DB_WTS_SR40_ValveControl".Data.Command[#BallIndex] := 0;
+	                "DB_WTS_SR40_ValveControl".Data.ResetFault[#BallIndex] := TRUE;
+	                #ResetPulse := TRUE;
+	                "DB_WTS_HMI_DN25".ResultCode := 0;
+	                RETURN;
+	            END_IF;
+	            
+	            IF #Target > 2 THEN
+	                RETURN;
+	            END_IF;
+	            IF #Target = 0 THEN
+	                "DB_WTS_SR40_ValveControl".Data.Command[#BallIndex] := 0;
+	                "DB_WTS_HMI_DN25".ResultCode := 0;
+	                RETURN;
+	            END_IF;
+	            IF "DB_WTS_SR40_ValveControl".Data.Busy[#BallIndex] THEN
+	                "DB_WTS_HMI_DN25".ResultCode := 4;
+	                RETURN;
+	            END_IF;
+	            "DB_WTS_SR40_ValveControl".Data.Command[#BallIndex] := 0;
+	            #PendingIndex := #BallIndex;
+	            #PendingTarget := #Target;
+	            #Pending := TRUE;
+	            "DB_WTS_HMI_DN25".Busy := TRUE;
+	            "DB_WTS_HMI_DN25".AckSeq := #PreviousAck;
+	        3:
+	            IF "DB_WTS_HMI_DN25".RegIndex > 1 THEN
+	                RETURN;
+	            END_IF;
+	            #RegIndex := USINT_TO_INT("DB_WTS_HMI_DN25".RegIndex) + 1;
+	            #Setpoint := "DB_WTS_HMI_DN25".Setpoint_pct;
+	            IF NOT ((#Setpoint >= 0.0) AND (#Setpoint <= 100.0)) THEN
+	                RETURN;
+	            END_IF;
+	            IF NOT "DB_WTS_RegValveAnalogIO".Data.AOEnable THEN
+	                "DB_WTS_HMI_DN25".ResultCode := 3;
+	                RETURN;
+	            END_IF;
+	            FOR #Index := 0 TO 3 DO
+	                IF "DB_WTS_RegValveAnalogIO".Data.AO_RawAt20mA[#Index] <=
+	                    "DB_WTS_RegValveAnalogIO".Data.AO_RawAt4mA[#Index] THEN
+	                    "DB_WTS_HMI_DN25".ResultCode := 3;
+	                    RETURN;
+	                END_IF;
+	            END_FOR;
+	            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#RegIndex] := #Setpoint;
+	            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#RegIndex] := TRUE;
+	            "DB_WTS_HMI_DN25".ResultCode := 0;
+	    END_CASE;
+END_FUNCTION_BLOCK
+

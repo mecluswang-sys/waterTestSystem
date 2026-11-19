@@ -1,0 +1,668 @@
+﻿DATA_BLOCK "DB_WTS_PC_Overview"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Buffer : Array[0..511] of Byte;
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+TYPE "UDT_WTS_SensorEngineering"
+VERSION : 0.1
+   STRUCT
+      Valid : Bool;   // 宸ョ▼閲忓綋鍓嶆湁鏁堬紱浣跨敤鏁板€煎墠蹇呴』妫€鏌?
+      ErrorCode : USInt;   // 閲囨牱銆佽秴鏃躲€佹牸寮忋€佸崟浣嶆垨浠〃鎶ヨ鍘熷洜
+      UnitCode : UInt;   // 浠〃鍘熷鍗曚綅鐮?
+      NativeValue : Real;   // 鎸変华琛ㄥ師鐢熷崟浣嶈В鐮佺殑娴嬮噺鍊?
+      Pressure_kgf_cm2 : Real;   // 鍘嬪姏宸ョ▼閲忥紝kgf/cm2
+      Temperature_C : Real;   // 娓╁害宸ョ▼閲忥紝鎽勬皬搴?
+      Flow_m3h : Real;   // 鎹㈢畻鍚庣殑浣撶Н娴侀噺锛宮3/h
+      ForwardTotal : Real;
+      ReverseTotal : Real;
+      NetTotal : Real;
+      Velocity_ms : Real;
+      Flow_pct : Real;
+      EmptyPipe_pct : UInt;
+      EmptyPipeAlarm : Bool;
+      ExcitationAlarm : Bool;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_RegValveEngineering"
+VERSION : 0.1
+   STRUCT
+      ValveIndex : USInt;
+      Command_pct : Real;
+      CommandValid : Bool;
+      Position_pct : Real;
+      PositionValid : Bool;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_BallValveEngineering"
+VERSION : 0.1
+   STRUCT
+      ValveNumber : USInt;
+      State : USInt;
+      Valid : Bool;
+   END_STRUCT;
+
+END_TYPE
+
+FUNCTION "FC_WTS_PC_PutDWord" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Offset : Int;
+      Value : DWord;
+   END_VAR
+
+
+BEGIN
+	    "DB_WTS_PC_Overview".Buffer[#Offset] := DWORD_TO_BYTE(SHR(IN := #Value, N := 24));
+	    "DB_WTS_PC_Overview".Buffer[#Offset + 1] := DWORD_TO_BYTE(SHR(IN := #Value, N := 16));
+	    "DB_WTS_PC_Overview".Buffer[#Offset + 2] := DWORD_TO_BYTE(SHR(IN := #Value, N := 8));
+	    "DB_WTS_PC_Overview".Buffer[#Offset + 3] := DWORD_TO_BYTE(#Value);
+END_FUNCTION
+
+TYPE "UDT_WTS_PipelineEngineering"
+VERSION : 0.1
+   STRUCT
+      Pressure : Array[1..5] of "UDT_WTS_SensorEngineering";
+      Temperature : "UDT_WTS_SensorEngineering";
+      Flow : "UDT_WTS_SensorEngineering";
+      RegValve : Array[0..1] of "UDT_WTS_RegValveEngineering";
+      BallValveCount : USInt;
+      BallValve : Array[1..4] of "UDT_WTS_BallValveEngineering";
+   END_STRUCT;
+
+END_TYPE
+
+FUNCTION "FC_WTS_PC_PutReal" : Void
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Offset : Int;
+      Value : Real;
+   END_VAR
+
+   VAR_TEMP 
+      RealValue : Real;
+      Bits AT RealValue : DWord;
+   END_VAR
+
+
+BEGIN
+	    #RealValue := #Value;
+	    "FC_WTS_PC_PutDWord"(Offset := #Offset,
+	                         Value := #Bits);
+END_FUNCTION
+
+TYPE "UDT_WTS_RegValveAnalogIO"
+VERSION : 0.1
+   STRUCT
+      AOEnable : Bool;
+      ValveGroup : Array[0..6] of USInt;
+      AO_Command_mA : Array[0..3] of Real;
+      AO_RawAt4mA : Array[0..3] of Int;
+      AO_RawAt20mA : Array[0..3] of Int;
+      AO_RawOut : Array[0..3] of Int;
+      AO_Valid : Array[0..3] of Bool;
+      SR40_AO_Command_mA : Array[0..2] of Real;
+      SR40_AO_CommandValid : Array[0..2] of Bool;
+      SR40_AO_UpdatePermit : Bool;
+      AI_RawIn : Array[0..6] of Int;
+      AI_RawAt4mA : Array[0..6] of Int;
+      AI_RawAt20mA : Array[0..6] of Int;
+      AI_Current_mA : Array[0..6] of Real;
+      AI_Position_pct : Array[0..6] of Real;
+      AI_Valid : Array[0..6] of Bool;
+      SR40_AO_Available : Bool;
+      SR40_AO_RawAt4mA : Array[0..2] of Int;
+      SR40_AO_RawAt20mA : Array[0..2] of Int;
+      SR40_AO_RawOut : Array[0..2] of Int;
+      AO_UsePercent : Array[0..6] of Bool;
+      AO_Command_pct : Array[0..6] of Real;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_SR40_ValveControl"
+VERSION : 0.1
+   STRUCT
+      Command : Array[1..15] of USInt;
+      MoveTimeout : Array[1..15] of Time;
+      ResetFault : Array[1..15] of Bool;
+      OpenOutput : Array[1..15] of Bool;
+      CloseOutput : Array[1..15] of Bool;
+      Busy : Array[1..15] of Bool;
+      Done : Array[1..15] of Bool;
+      FaultCode : Array[1..15] of USInt;
+      DigitalCommand : Array[0..3] of Byte;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_SR40_ValveFeedback"
+VERSION : 0.1
+   STRUCT
+      SR40Ready : Bool;
+      ValveOpenLimit : Array[1..15] of Bool;
+      ValveCloseLimit : Array[1..15] of Bool;
+      ValveState : Array[1..15] of USInt;
+      ValveDataValid : Array[1..15] of Bool;
+   END_STRUCT;
+
+END_TYPE
+
+DATA_BLOCK "DB_WTS_Engineering_DN50"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_PipelineEngineering";
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_Engineering_DN25"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_PipelineEngineering";
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_Engineering_Total"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Pressure : Array[1..3] of "UDT_WTS_SensorEngineering";
+      RegValve : "UDT_WTS_RegValveEngineering";
+      BallValve : Array[1..5] of "UDT_WTS_BallValveEngineering";
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_RegValveAnalogIO"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_RegValveAnalogIO";
+   END_STRUCT;
+
+
+BEGIN
+   Data.ValveGroup[1] := 1;
+   Data.ValveGroup[2] := 1;
+   Data.ValveGroup[3] := 2;
+   Data.ValveGroup[4] := 2;
+   Data.ValveGroup[5] := 3;
+   Data.ValveGroup[6] := 3;
+   Data.AO_Command_mA[0] := 4.0;
+   Data.AO_Command_mA[1] := 4.0;
+   Data.AO_Command_mA[2] := 4.0;
+   Data.AO_Command_mA[3] := 4.0;
+   Data.AO_RawAt4mA[0] := 5530;
+   Data.AO_RawAt4mA[1] := 5530;
+   Data.AO_RawAt4mA[2] := 5530;
+   Data.AO_RawAt4mA[3] := 5530;
+   Data.AO_RawAt20mA[0] := 27648;
+   Data.AO_RawAt20mA[1] := 27648;
+   Data.AO_RawAt20mA[2] := 27648;
+   Data.AO_RawAt20mA[3] := 27648;
+   Data.SR40_AO_Command_mA[0] := 4.0;
+   Data.SR40_AO_Command_mA[1] := 4.0;
+   Data.SR40_AO_Command_mA[2] := 4.0;
+
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_RegValveEngineering" : "UDT_WTS_RegValveEngineering"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      ValveIndex : Int;
+      InputData : "UDT_WTS_RegValveAnalogIO";
+   END_VAR
+
+   VAR_TEMP 
+      CommandPct : Real;
+      Permit : Bool;
+   END_VAR
+
+
+BEGIN
+	    #FC_WTS_RegValveEngineering.ValveIndex := INT_TO_USINT(#ValveIndex);
+	    #FC_WTS_RegValveEngineering.Command_pct := 0.0;
+	    #FC_WTS_RegValveEngineering.CommandValid := FALSE;
+	    #FC_WTS_RegValveEngineering.Position_pct := 0.0;
+	    #FC_WTS_RegValveEngineering.PositionValid := FALSE;
+	    IF (#ValveIndex < 0) OR (#ValveIndex > 6) THEN
+	        RETURN;
+	    END_IF;
+	    IF #ValveIndex < 4 THEN
+	        #CommandPct := (#InputData.AO_Command_mA[#ValveIndex] - 4.0) * 6.25;
+	        #Permit := #InputData.AO_Valid[0] AND #InputData.AO_Valid[1] AND
+	        #InputData.AO_Valid[2] AND #InputData.AO_Valid[3];
+	    ELSE
+	        #CommandPct := (#InputData.SR40_AO_Command_mA[#ValveIndex - 4] - 4.0) * 6.25;
+	        #Permit := #InputData.SR40_AO_UpdatePermit;
+	    END_IF;
+	    IF #InputData.AO_UsePercent[#ValveIndex] THEN
+	        #CommandPct := #InputData.AO_Command_pct[#ValveIndex];
+	    END_IF;
+	    IF (#CommandPct >= 0.0) AND (#CommandPct <= 100.0) THEN
+	        #FC_WTS_RegValveEngineering.Command_pct := #CommandPct;
+	        #FC_WTS_RegValveEngineering.CommandValid := #Permit;
+	    END_IF;
+	    #FC_WTS_RegValveEngineering.PositionValid := #InputData.AI_Valid[#ValveIndex];
+	    IF #InputData.AI_Valid[#ValveIndex] THEN
+	        #FC_WTS_RegValveEngineering.Position_pct := #InputData.AI_Position_pct[#ValveIndex];
+	    END_IF;
+END_FUNCTION
+
+DATA_BLOCK "DB_WTS_SR40_ValveControl"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_SR40_ValveControl";
+   END_STRUCT;
+
+
+BEGIN
+	Data.MoveTimeout[1] := T#40s;
+	Data.MoveTimeout[2] := T#40s;
+	Data.MoveTimeout[3] := T#40s;
+	Data.MoveTimeout[4] := T#40s;
+	Data.MoveTimeout[5] := T#40s;
+	Data.MoveTimeout[6] := T#40s;
+	Data.MoveTimeout[7] := T#40s;
+	Data.MoveTimeout[8] := T#40s;
+	Data.MoveTimeout[9] := T#40s;
+	Data.MoveTimeout[10] := T#40s;
+	Data.MoveTimeout[11] := T#40s;
+	Data.MoveTimeout[12] := T#40s;
+	Data.MoveTimeout[13] := T#40s;
+	Data.MoveTimeout[14] := T#40s;
+	Data.MoveTimeout[15] := T#40s;
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_Engineering_DN100"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_PipelineEngineering";
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_PC_PutSensor" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Index : Int;
+      Kind : USInt;
+      Data : "UDT_WTS_SensorEngineering";
+   END_VAR
+
+   VAR_TEMP 
+      Offset : Int;
+      Value : Real;
+   END_VAR
+
+
+BEGIN
+	    #Offset := 16 + #Index * 8;
+	    #Value := #Data.Pressure_kgf_cm2;
+	    IF #Kind = 2 THEN
+	        #Value := #Data.Temperature_C;
+	    ELSIF #Kind = 3 THEN
+	        #Value := #Data.Flow_m3h;
+	    END_IF;
+	    "FC_WTS_PC_PutReal"(Offset := #Offset,
+	                        Value := #Value);
+	    "DB_WTS_PC_Overview".Buffer[#Offset + 4] := BOOL_TO_BYTE(#Data.Valid);
+	    "DB_WTS_PC_Overview".Buffer[#Offset + 5] := USINT_TO_BYTE(#Data.ErrorCode);
+END_FUNCTION
+
+FUNCTION "FC_WTS_PC_GetDWord" : DWord
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Offset : Int;
+   END_VAR
+
+
+BEGIN
+	    #FC_WTS_PC_GetDWord := SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset]), N := 24) OR
+	    SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset + 1]), N := 16) OR
+	    SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset + 2]), N := 8) OR
+	    BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset + 3]);
+END_FUNCTION
+
+DATA_BLOCK "DB_WTS_SR40_ValveFeedback"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Data : "UDT_WTS_SR40_ValveFeedback";
+      DigitalStatus : Array[0..6] of Byte;
+   END_STRUCT;
+
+
+BEGIN
+
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_PC_Overview"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT 
+      PcPermit : Array[0..3] of Bool;
+      PumpStatus : Array[0..3] of Bool;
+      PumpMappingValid : Bool;
+   END_VAR
+
+   VAR_OUTPUT 
+      PumpStartRequest : Array[0..1] of Bool;
+      PumpFrequencyRequest_Hz : Array[0..1] of Real;
+   END_VAR
+
+   VAR 
+      Initialized : Bool;
+      PreviousPermit : Array[0..3] of Bool;
+      LastRequest : DWord;
+      Ack : DWord;
+      Revision : UDInt;
+      ResultCode : Byte;
+      Pending : Bool;
+      PendingValve : Int;
+      PendingGroup : Int;
+      PendingTarget : USInt;
+      ResetPulse : Bool;
+      PublishTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      PublishTimerEnable : Bool := TRUE;
+      PumpStartState : Array[0..1] of Bool;
+      PumpFrequencyState_Hz : Array[0..1] of Real;
+   END_VAR
+
+   VAR_TEMP 
+      Index : Int;
+      Group : Int;
+      Offset : Int;
+      Device : Int;
+      Operation : Byte;
+      Sequence : DWord;
+      Bits : DWord;
+      Value AT Bits : Real;
+      PermitChanged : Bool;
+      Pipeline : "UDT_WTS_PipelineEngineering";
+      RegValve : "UDT_WTS_RegValveEngineering";
+   END_VAR
+
+
+BEGIN
+	    #PermitChanged := NOT #Initialized;
+	    FOR #Group := 0 TO 3 DO
+	        IF #PcPermit[#Group] <> #PreviousPermit[#Group] THEN
+	            #PermitChanged := TRUE;
+	        END_IF;
+	    END_FOR;
+	    FOR #Index := 1 TO 15 DO
+	        #Group := 0;
+	        IF #Index >= 12 THEN
+	            #Group := 3;
+	        ELSIF #Index >= 9 THEN
+	            #Group := 2;
+	        ELSIF #Index >= 6 THEN
+	            #Group := 1;
+	        END_IF;
+	        IF #PcPermit[#Group] OR #PreviousPermit[#Group] THEN
+	            "DB_WTS_SR40_ValveControl".Data.ResetFault[#Index] := FALSE;
+	            IF #PermitChanged THEN
+	                "DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;
+	            END_IF;
+	        END_IF;
+	    END_FOR;
+	    IF #PermitChanged AND (#PcPermit[0] OR #PreviousPermit[0]) THEN
+	        FOR #Index := 0 TO 1 DO
+	            #PumpStartState[#Index] := FALSE;
+	            #PumpFrequencyState_Hz[#Index] := 0.0;
+	        END_FOR;
+	    END_IF;
+	    IF NOT #PumpMappingValid THEN
+	        FOR #Index := 0 TO 1 DO
+	            #PumpStartState[#Index] := FALSE;
+	            #PumpFrequencyState_Hz[#Index] := 0.0;
+	        END_FOR;
+	    END_IF;
+	    #Sequence := "FC_WTS_PC_GetDWord"(Offset := 392);
+	    IF #PermitChanged THEN
+	        #LastRequest := #Sequence;
+	        #Ack := #Sequence;
+	        #ResultCode := BYTE#1;
+	        #Pending := FALSE;
+	        #ResetPulse := FALSE;
+	        #Initialized := TRUE;
+	    ELSIF #ResetPulse THEN
+	        #ResetPulse := FALSE;
+	    ELSIF #Pending THEN
+	        #Pending := FALSE;
+	        #Ack := #LastRequest;
+	        #ResultCode := BYTE#3;
+			IF #PcPermit[#PendingGroup] AND
+	            "DB_WTS_SR40_ValveFeedback".Data.SR40Ready AND
+	            "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#PendingValve] AND
+	            ("DB_WTS_SR40_ValveControl".Data.MoveTimeout[#PendingValve] > T#0ms) AND
+	            ("DB_WTS_SR40_ValveControl".Data.FaultCode[#PendingValve] = 0) THEN
+	            "DB_WTS_SR40_ValveControl".Data.Command[#PendingValve] := #PendingTarget;
+	            #ResultCode := BYTE#0;
+	        END_IF;
+	    ELSIF #Sequence <> #LastRequest THEN
+	        #LastRequest := #Sequence;
+	        #Operation := "DB_WTS_PC_Overview".Buffer[386];
+	        #Device := BYTE_TO_INT("DB_WTS_PC_Overview".Buffer[387]);
+	        #Bits := "FC_WTS_PC_GetDWord"(Offset := 388);
+	        #ResultCode := BYTE#2;
+	        #Group := -1;
+	        IF ((#Operation = BYTE#1) OR (#Operation = BYTE#2)) AND
+	            (#Device >= 1) AND (#Device <= 15) THEN
+	            #Group := 0;
+	            IF #Device >= 12 THEN
+	                #Group := 3;
+	            ELSIF #Device >= 9 THEN
+	                #Group := 2;
+	            ELSIF #Device >= 6 THEN
+	                #Group := 1;
+	            END_IF;
+	        ELSIF (#Operation = BYTE#3) AND (#Device >= 1) AND (#Device <= 7) THEN
+	            #Group := #Device / 2;
+	        ELSIF ((#Operation = BYTE#4) OR (#Operation = BYTE#5)) AND
+	            (#Device >= 1) AND (#Device <= 2) THEN
+	            #Group := 0;
+	        END_IF;
+	        IF ("DB_WTS_PC_Overview".Buffer[384] <> BYTE#0) OR
+	            ("DB_WTS_PC_Overview".Buffer[385] <> BYTE#1) THEN
+	            #ResultCode := BYTE#5;
+	        ELSIF #Group >= 0 THEN
+	            IF NOT #PcPermit[#Group] THEN
+	                #ResultCode := BYTE#1;
+	            ELSIF (((#Operation = BYTE#4) OR (#Operation = BYTE#5)) AND NOT #PumpMappingValid) THEN
+	                #ResultCode := BYTE#3;
+	            ELSIF (#Operation = BYTE#4) THEN
+	                #ResultCode := BYTE#2;
+	                IF (#Value = 0.0) OR (#Value = 1.0) THEN
+	                    #PumpStartState[#Device - 1] := (#Value = 1.0);
+	                    #ResultCode := BYTE#0;
+	                END_IF;
+	            ELSIF (#Operation = BYTE#5) THEN
+	                #ResultCode := BYTE#2;
+	                IF (#Value >= 0.0) AND (#Value <= 50.0) THEN
+	                    #PumpFrequencyState_Hz[#Device - 1] := #Value;
+	                    #ResultCode := BYTE#0;
+	                END_IF;
+	            ELSIF (#Operation = BYTE#1) OR (#Operation = BYTE#2) THEN
+	                IF (#Operation = BYTE#1) AND (#Value = 0.0) THEN
+	                    "DB_WTS_SR40_ValveControl".Data.Command[#Device] := 0;
+	                    #ResultCode := BYTE#0;
+	                ELSIF ((#Operation = BYTE#1) AND ((#Value = 1.0) OR (#Value = 2.0))) OR
+	                    ((#Operation = BYTE#2) AND (#Value = 0.0)) THEN
+	                    #ResultCode := BYTE#3;
+	                    IF "DB_WTS_SR40_ValveControl".Data.Busy[#Device] THEN
+	                        #ResultCode := BYTE#4;
+						ELSIF "DB_WTS_SR40_ValveFeedback".Data.SR40Ready AND
+	                        "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Device] AND
+	                        ("DB_WTS_SR40_ValveControl".Data.MoveTimeout[#Device] > T#0ms) THEN
+	                        "DB_WTS_SR40_ValveControl".Data.Command[#Device] := 0;
+	                        IF #Operation = BYTE#2 THEN
+	                            "DB_WTS_SR40_ValveControl".Data.ResetFault[#Device] := TRUE;
+	                            #ResetPulse := TRUE;
+	                            #ResultCode := BYTE#0;
+	                        ELSE
+	                            #Pending := TRUE;
+	                            #PendingValve := #Device;
+	                            #PendingGroup := #Group;
+	                            #PendingTarget := REAL_TO_USINT(#Value);
+	                        END_IF;
+	                    END_IF;
+	                END_IF;
+	            ELSIF #Operation = BYTE#3 THEN
+	                #ResultCode := BYTE#3;
+	                IF (#Device >= 1) AND (#Device <= 7) AND
+	                    (#Value >= 0.0) AND (#Value <= 100.0) AND
+	                    "DB_WTS_RegValveAnalogIO".Data.AOEnable THEN
+	                    "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#Device - 1] := #Value;
+	                    "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#Device - 1] := TRUE;
+	                    #ResultCode := BYTE#0;
+	                END_IF;
+	            END_IF;
+	        END_IF;
+	        IF NOT #Pending THEN
+	            #Ack := #LastRequest;
+	        END_IF;
+	    END_IF;
+	    FOR #Group := 0 TO 3 DO
+	        #PreviousPermit[#Group] := #PcPermit[#Group];
+	    END_FOR;
+	    // 鍒版椂鍙戝竷涓€娆★紱涓嬩竴鎵弿灏?IN 鎷変綆涓€鎷嶅浣?TON锛屽啀寮€濮嬩笅涓€鍛ㄦ湡銆?
+	    #PublishTimer(IN := #PublishTimerEnable,
+	                  PT := T#100ms);
+	    IF #PublishTimerEnable AND #PublishTimer.Q THEN
+	        #PublishTimerEnable := FALSE;
+	    ELSE
+	        IF NOT #PublishTimerEnable THEN
+	            #PublishTimerEnable := TRUE;
+	        END_IF;
+	        RETURN;
+	    END_IF;
+	    #Revision := #Revision + UDINT#1;
+	    "FC_WTS_PC_PutDWord"(Offset := 4,
+	                         Value := UDINT_TO_DWORD(#Revision));
+	    "DB_WTS_PC_Overview".Buffer[0] := BYTE#0;
+	    "DB_WTS_PC_Overview".Buffer[1] := BYTE#1;
+	    "DB_WTS_PC_Overview".Buffer[2] := BYTE#0;
+	    FOR #Group := 0 TO 3 DO
+	        #PreviousPermit[#Group] := #PcPermit[#Group];
+	        IF #PcPermit[#Group] THEN
+	            "DB_WTS_PC_Overview".Buffer[2] := "DB_WTS_PC_Overview".Buffer[2] OR SHL(IN := BYTE#1, N := #Group);
+	        END_IF;
+	    END_FOR;
+	    FOR #Index := 1 TO 3 DO
+	        "FC_WTS_PC_PutSensor"(Index := #Index - 1,
+	                              Kind := 1,
+	                              Data := "DB_WTS_Engineering_Total".Pressure[#Index]);
+	    END_FOR;
+	    FOR #Group := 1 TO 3 DO
+	        CASE #Group OF
+	            1:
+	                #Pipeline := "DB_WTS_Engineering_DN25".Data;
+	            2:
+	                #Pipeline := "DB_WTS_Engineering_DN50".Data;
+	            3:
+	                #Pipeline := "DB_WTS_Engineering_DN100".Data;
+	        END_CASE;
+	        FOR #Index := 1 TO 5 DO
+	            // Pressure 璁板綍鍦?Buffer 涓繛缁帓鍒楋細鎬荤 P1..P3 涓虹储寮?0..2锛?
+	            // DN25 P4..P8 浠庣储寮?3 寮€濮嬶紝鍚庣画姣忎釜 DN 鍒嗗尯鍚勯『寤?5 涓綅缃€?
+	            "FC_WTS_PC_PutSensor"(Index := 2 + (#Group - 1) * 5 + #Index,
+	                                  Kind := 1,
+	                                  Data := #Pipeline.Pressure[#Index]);
+	        END_FOR;
+	        "FC_WTS_PC_PutSensor"(Index := 17 + #Group,
+	                              Kind := 2,
+	                              Data := #Pipeline.Temperature);
+	        "FC_WTS_PC_PutSensor"(Index := 20 + #Group,
+	                              Kind := 3,
+	                              Data := #Pipeline.Flow);
+	    END_FOR;
+	    FOR #Index := 1 TO 15 DO
+	        #Offset := 208 + (#Index - 1) * 2;
+	        "DB_WTS_PC_Overview".Buffer[#Offset] := USINT_TO_BYTE("DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index]);
+	        "DB_WTS_PC_Overview".Buffer[#Offset + 1] := USINT_TO_BYTE("DB_WTS_SR40_ValveControl".Data.FaultCode[#Index]);
+	        IF NOT "DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN
+	            "DB_WTS_PC_Overview".Buffer[#Offset] := BYTE#0;
+	        END_IF;
+	        "DB_WTS_PC_Overview".Buffer[336 + #Index - 1] := BOOL_TO_BYTE("DB_WTS_SR40_ValveControl".Data.Busy[#Index]);
+	    END_FOR;
+	    "DB_WTS_PC_Overview".Buffer[352] := BYTE#0;
+	    "DB_WTS_PC_Overview".Buffer[353] := BYTE#0;
+	    "FC_WTS_PC_PutReal"(Offset := 354,
+	                        Value := 0.0);
+	    "FC_WTS_PC_PutReal"(Offset := 358,
+	                        Value := 0.0);
+	    "DB_WTS_PC_Overview".Buffer[362] := BOOL_TO_BYTE(#PumpMappingValid);
+	    IF #PumpMappingValid THEN
+	        "DB_WTS_PC_Overview".Buffer[352] := BOOL_TO_BYTE(#PumpStatus[0]) OR
+	        SHL(IN := BOOL_TO_BYTE(#PumpStatus[1]), N := 1);
+	        "DB_WTS_PC_Overview".Buffer[353] := BOOL_TO_BYTE(#PumpStatus[2]) OR
+	        SHL(IN := BOOL_TO_BYTE(#PumpStatus[3]), N := 1);
+	        "FC_WTS_PC_PutReal"(Offset := 354,
+	                            Value := #PumpFrequencyState_Hz[0]);
+	        "FC_WTS_PC_PutReal"(Offset := 358,
+	                            Value := #PumpFrequencyState_Hz[1]);
+	    END_IF;
+	    FOR #Index := 0 TO 1 DO
+	        #PumpStartRequest[#Index] := #PumpStartState[#Index];
+	        #PumpFrequencyRequest_Hz[#Index] := #PumpFrequencyState_Hz[#Index];
+	    END_FOR;
+	    FOR #Index := 0 TO 6 DO
+	        #RegValve := "FC_WTS_RegValveEngineering"(ValveIndex := #Index, InputData := "DB_WTS_RegValveAnalogIO".Data);
+	        #Offset := 240 + #Index * 12;
+	        "FC_WTS_PC_PutReal"(Offset := #Offset,
+	                            Value := #RegValve.Command_pct);
+	        "FC_WTS_PC_PutReal"(Offset := #Offset + 4,
+	                            Value := #RegValve.Position_pct);
+	        "DB_WTS_PC_Overview".Buffer[#Offset + 8] := BOOL_TO_BYTE(#RegValve.CommandValid);
+	        "DB_WTS_PC_Overview".Buffer[#Offset + 9] := BOOL_TO_BYTE(#RegValve.PositionValid);
+	    END_FOR;
+	    "FC_WTS_PC_PutDWord"(Offset := 400,
+	                         Value := #Ack);
+	    "DB_WTS_PC_Overview".Buffer[404] := #ResultCode;
+	    "DB_WTS_PC_Overview".Buffer[405] := BOOL_TO_BYTE(#Pending);
+	    IF #Revision = UDINT#4294967295 THEN
+	        #Revision := UDINT#0;
+	    ELSE
+	        #Revision := #Revision + UDINT#1;
+	    END_IF;
+	    "FC_WTS_PC_PutDWord"(Offset := 508,
+	                         Value := UDINT_TO_DWORD(#Revision));
+	    "FC_WTS_PC_PutDWord"(Offset := 4,
+	                         Value := UDINT_TO_DWORD(#Revision));
+END_FUNCTION_BLOCK
+

@@ -1,0 +1,331 @@
+﻿TYPE "UDT_WTS_RS485_DeviceRaw"
+VERSION : 0.1
+   STRUCT
+      PollOk : Bool;
+      WordCount : UInt;
+      LastStatus : Word;
+      Raw : Array[0..23] of Word;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_SensorEngineering"
+VERSION : 0.1
+   STRUCT
+      Valid : Bool;   // 宸ョ▼閲忓綋鍓嶆湁鏁堬紱浣跨敤鏁板€煎墠蹇呴』妫€鏌?
+      ErrorCode : USInt;   // 閲囨牱銆佽秴鏃躲€佹牸寮忋€佸崟浣嶆垨浠〃鎶ヨ鍘熷洜
+      UnitCode : UInt;   // 浠〃鍘熷鍗曚綅鐮?
+      NativeValue : Real;   // 鎸変华琛ㄥ師鐢熷崟浣嶈В鐮佺殑娴嬮噺鍊?
+      Pressure_kgf_cm2 : Real;   // 鍘嬪姏宸ョ▼閲忥紝kgf/cm2
+      Temperature_C : Real;   // 娓╁害宸ョ▼閲忥紝鎽勬皬搴?
+      Flow_m3h : Real;   // 鎹㈢畻鍚庣殑浣撶Н娴侀噺锛宮3/h
+      ForwardTotal : Real;
+      ReverseTotal : Real;
+      NetTotal : Real;
+      Velocity_ms : Real;
+      Flow_pct : Real;
+      EmptyPipe_pct : UInt;
+      EmptyPipeAlarm : Bool;
+      ExcitationAlarm : Bool;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_RegValveEngineering"
+VERSION : 0.1
+   STRUCT
+      ValveIndex : USInt;
+      Command_pct : Real;
+      CommandValid : Bool;
+      Position_pct : Real;
+      PositionValid : Bool;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_WTS_BallValveEngineering"
+VERSION : 0.1
+   STRUCT
+      ValveNumber : USInt;
+      State : USInt;
+      Valid : Bool;
+   END_STRUCT;
+
+END_TYPE
+
+FUNCTION "FC_WTS_RegisterFloat" : Real
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT 
+      LowWord : Word;
+      HighWord : Word;
+   END_VAR
+
+   VAR_OUTPUT 
+      Valid : Bool;
+   END_VAR
+
+   VAR_TEMP 
+      Bits : DWord;
+      FloatValue AT Bits : Real;
+   END_VAR
+
+
+BEGIN
+	    #Bits := SHL(IN := WORD_TO_DWORD(#HighWord), N := 16) OR WORD_TO_DWORD(#LowWord);
+	    #Valid := (#Bits AND DWORD#16#7F800000) <> DWORD#16#7F800000;
+	    #FC_WTS_RegisterFloat := 0.0;
+	    IF #Valid THEN
+	        #FC_WTS_RegisterFloat := #FloatValue;
+	    END_IF;
+END_FUNCTION
+
+TYPE "UDT_WTS_PipelineEngineering"
+VERSION : 0.1
+   STRUCT
+      Pressure : Array[1..5] of "UDT_WTS_SensorEngineering";
+      Temperature : "UDT_WTS_SensorEngineering";
+      Flow : "UDT_WTS_SensorEngineering";
+      RegValve : Array[0..1] of "UDT_WTS_RegValveEngineering";
+      BallValveCount : USInt;
+      BallValve : Array[1..4] of "UDT_WTS_BallValveEngineering";
+   END_STRUCT;
+
+END_TYPE
+
+FUNCTION_BLOCK "FB_WTS_SensorEngineering"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Kind : USInt;
+      InputData : "UDT_WTS_RS485_DeviceRaw";
+   END_VAR
+
+   VAR_OUTPUT 
+      Data : "UDT_WTS_SensorEngineering";
+   END_VAR
+
+   VAR 
+      PollPrev : Bool;
+      SeenInvalid : Bool;
+      SeenSample : Bool;
+      AgeTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+   END_VAR
+
+   VAR_TEMP 
+      NewSample : Bool;
+      RequiredWords : UInt;
+      UnitFactor : Real;
+      UnitValid : Bool;
+      FormatValid : Bool;
+      FloatValid : Bool;
+      Gain : Real;
+      Offset : Real;
+      Divisor : Real;
+      Index : Int;
+      Values : Array[0..5] of Real;
+   END_VAR
+
+
+BEGIN
+	    // 姣忔璋冪敤鍏堟竻绌鸿緭鍑猴紝闃叉褰撳墠鏍锋湰鏃犳晥鏃剁户缁樉绀轰笂涓€绗旀棫宸ョ▼鍊笺€?
+	    #Data.Valid := FALSE;
+	    #Data.ErrorCode := 0;
+	    #Data.UnitCode := 0;
+	    #Data.NativeValue := 0.0;
+	    #Data.Pressure_kgf_cm2 := 0.0;
+	    #Data.Temperature_C := 0.0;
+	    #Data.Flow_m3h := 0.0;
+	    #Data.ForwardTotal := 0.0;
+	    #Data.ReverseTotal := 0.0;
+	    #Data.NetTotal := 0.0;
+	    #Data.Velocity_ms := 0.0;
+	    #Data.Flow_pct := 0.0;
+	    #Data.EmptyPipe_pct := 0;
+	    #Data.EmptyPipeAlarm := FALSE;
+	    #Data.ExcitationAlarm := FALSE;
+	    
+	    // 闇€瑕佸厛瑙傚療鍒?PollOk=FALSE锛屽啀瑙傚療鍒?TRUE锛屾墠鎶婃垚鍔熶簨鍔¤浣滄柊鏍锋湰銆?
+	    // 閲囬泦 FB 鍦ㄦ瘡绗旇姹傚彂璧锋椂娓?PollOk锛屾垚鍔熷鍒舵暟鎹悗鍐嶇疆 TRUE銆?
+	    IF NOT #InputData.PollOk THEN
+	        #SeenInvalid := TRUE;
+	    END_IF;
+	    #NewSample := #SeenInvalid AND
+	    #InputData.PollOk AND NOT #PollPrev;
+	    #PollPrev := #InputData.PollOk;
+	    IF #NewSample THEN
+	        #SeenSample := TRUE;
+	    END_IF;
+	    // 鏈夋柊鏍锋湰鏃堕噸鍚?5 绉掓柊椴滃害璁℃椂锛涜秴杩囨湡闄愬悗璇ュ伐绋嬮噺澶辨晥銆?
+	    #AgeTimer(IN := #SeenSample AND NOT #NewSample,
+	              PT := T#5s);
+	    
+	    IF NOT #InputData.PollOk OR NOT #SeenSample THEN
+	        #Data.ErrorCode := 2;
+	        RETURN;
+	    END_IF;
+	    IF #AgeTimer.Q THEN
+	        #Data.ErrorCode := 3;
+	        RETURN;
+	    END_IF;
+	    
+	    // Kind: 1=楂樼簿搴﹀ぇ琛ㄥ帇鍔涳紝2=鏁存暟灏忚〃鍘嬪姏锛?=娓╁害锛?=娴侀噺銆?
+	    CASE #Kind OF
+	        1:
+	            #RequiredWords := 17;
+	        2, 3:
+	            #RequiredWords := 7;
+	        4:
+	            #RequiredWords := 18;
+	        ELSE
+	            #Data.ErrorCode := 5;
+	            RETURN;
+	    END_CASE;
+	    IF (#InputData.WordCount < #RequiredWords) OR (#InputData.WordCount > 24) THEN
+	        #Data.ErrorCode := 4;
+	        RETURN;
+	    END_IF;
+	    
+	    #FormatValid := TRUE;
+	    #UnitValid := TRUE;
+	    #UnitFactor := 0.0;
+	    CASE #Kind OF
+	        1:
+	            #Data.UnitCode := WORD_TO_UINT(#InputData.Raw[9]);
+	            #Data.NativeValue := "FC_WTS_RegisterFloat"(
+	                                                        LowWord := #InputData.Raw[2], HighWord := #InputData.Raw[3], Valid => #FloatValid);
+	            #FormatValid := #FloatValid;
+	            #Gain := "FC_WTS_RegisterFloat"(
+	                                            LowWord := #InputData.Raw[15], HighWord := #InputData.Raw[16], Valid => #FloatValid);
+	            #FormatValid := #FormatValid AND #FloatValid;
+	            #Offset := "FC_WTS_RegisterFloat"(
+	                                              LowWord := #InputData.Raw[13], HighWord := #InputData.Raw[14], Valid => #FloatValid);
+	            #FormatValid := #FormatValid AND #FloatValid AND
+	            (ABS(#Data.NativeValue) <= 1.0E20) AND
+	            (ABS(#Gain) > 0.0) AND (ABS(#Gain) <= 1.0E10) AND (ABS(#Offset) <= 1.0E20);
+	            #UnitValid := #Data.UnitCode = 10;
+	            IF #FormatValid AND #UnitValid THEN
+	                #Data.Pressure_kgf_cm2 := #Data.NativeValue * #Gain + #Offset;
+	            END_IF;
+	        2, 3:
+	            #Data.UnitCode := WORD_TO_UINT(#InputData.Raw[2]);
+	            #FormatValid := #InputData.Raw[3] <= WORD#4;
+	            #Divisor := 1.0;
+	            IF #FormatValid THEN
+	                FOR #Index := 1 TO WORD_TO_INT(#InputData.Raw[3]) DO
+	                    #Divisor := #Divisor * 10.0;
+	                END_FOR;
+	                #Data.NativeValue := INT_TO_REAL(WORD_TO_INT(#InputData.Raw[4])) / #Divisor;
+	            END_IF;
+	            IF #Kind = 3 THEN
+	                CASE #Data.UnitCode OF
+	                    20:
+	                        #Data.Temperature_C := #Data.NativeValue;
+	                    22:
+	                        #Data.Temperature_C := (#Data.NativeValue - 32.0) / 1.8;
+	                    ELSE
+	                        #UnitValid := FALSE;
+	                END_CASE;
+	            ELSE
+	                #UnitValid := #Data.UnitCode = 5;
+	                IF #FormatValid AND #UnitValid THEN
+	                    #Data.Pressure_kgf_cm2 := #Data.NativeValue;
+	                END_IF;
+	            END_IF;
+	        4:
+	            #Data.UnitCode := WORD_TO_UINT(#InputData.Raw[15]);
+	            FOR #Index := 0 TO 2 DO
+	                #Values[#Index] := "FC_WTS_RegisterFloat"(
+	                                                          LowWord := #InputData.Raw[#Index * 2 + 1],
+	                                                          HighWord := #InputData.Raw[#Index * 2], Valid => #FloatValid);
+	                #FormatValid := #FormatValid AND #FloatValid AND (ABS(#Values[#Index]) <= 1.0E20);
+	            END_FOR;
+	            FOR #Index := 3 TO 5 DO
+	                #Values[#Index] := "FC_WTS_RegisterFloat"(
+	                                                          LowWord := #InputData.Raw[#Index * 2 + 3],
+	                                                          HighWord := #InputData.Raw[#Index * 2 + 2], Valid => #FloatValid);
+	                #FormatValid := #FormatValid AND #FloatValid AND (ABS(#Values[#Index]) <= 1.0E20);
+	            END_FOR;
+	            #Data.ForwardTotal := #Values[0];
+	            #Data.ReverseTotal := #Values[1];
+	            #Data.NetTotal := #Values[2];
+	            #Data.NativeValue := #Values[3];
+	            #Data.Velocity_ms := #Values[4];
+	            #Data.Flow_pct := #Values[5];
+	            #Data.EmptyPipe_pct := WORD_TO_UINT(#InputData.Raw[14]);
+	            #Data.EmptyPipeAlarm := #InputData.Raw[16] <> WORD#0;
+	            #Data.ExcitationAlarm := #InputData.Raw[17] <> WORD#0;
+	            CASE #Data.UnitCode OF
+	                0:
+	                    #UnitFactor := 0.001;
+	                1:
+	                    #UnitFactor := 0.06;
+	                2:
+	                    #UnitFactor := 3.6;
+	                3:
+	                    #UnitFactor := 1.0;
+	                4:
+	                    #UnitFactor := 60.0;
+	                5:
+	                    #UnitFactor := 3600.0;
+	                ELSE
+	                    #UnitValid := FALSE;
+	            END_CASE;
+	            IF #FormatValid AND #UnitValid THEN
+	                #Data.Flow_m3h := #Data.NativeValue * #UnitFactor;
+	            END_IF;
+	    END_CASE;
+	    
+	    IF NOT #FormatValid THEN
+	        #Data.ErrorCode := 5;
+	    ELSIF NOT #UnitValid THEN
+	        #Data.ErrorCode := 6;
+	    ELSIF #Data.EmptyPipeAlarm OR #Data.ExcitationAlarm THEN
+	        #Data.ErrorCode := 7;
+	    ELSE
+	        #Data.Valid := TRUE;
+	    END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_PipelineEngineering"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      PressureRaw : Array[1..5] of "UDT_WTS_RS485_DeviceRaw";
+      TemperatureRaw : "UDT_WTS_RS485_DeviceRaw";
+      FlowRaw : "UDT_WTS_RS485_DeviceRaw";
+   END_VAR
+
+   VAR_IN_OUT 
+      Data : "UDT_WTS_PipelineEngineering";
+   END_VAR
+
+   VAR 
+      Pressure : Array[1..5] of "FB_WTS_SensorEngineering";
+      Temperature : "FB_WTS_SensorEngineering";
+      Flow : "FB_WTS_SensorEngineering";
+   END_VAR
+
+   VAR_TEMP 
+      Index : Int;
+   END_VAR
+
+
+BEGIN
+	    // DN25/DN50/DN100 鐨?5 涓帇鍔涚偣鍧囦负楂樼簿搴﹀ぇ琛ㄦ牸寮忋€?
+	    FOR #Index := 1 TO 5 DO
+	        #Pressure[#Index](
+	                          Kind := 1,
+	                          InputData := #PressureRaw[#Index],
+	                          Data => #Data.Pressure[#Index]);
+	    END_FOR;
+	    #Temperature(
+	                 Kind := 3,
+	                 InputData := #TemperatureRaw,
+	                 Data => #Data.Temperature);
+	    #Flow(
+	          Kind := 4,
+	          InputData := #FlowRaw,
+	          Data => #Data.Flow);
+END_FUNCTION_BLOCK
+

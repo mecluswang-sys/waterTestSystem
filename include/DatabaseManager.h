@@ -15,6 +15,39 @@
 namespace WaterTest
 {
 
+    struct TestRunRecord
+    {
+        QString id;
+        QString model;
+        QString fixtureId;
+        QString serialNumber;
+        QString batchNumber;
+        QString operatorId;
+        QString recipeId;
+        QString recipeVersion;
+        QString status = QStringLiteral("RUNNING");
+        qint64 startedAtMs = 0;
+        qint64 endedAtMs = 0;
+        QString summary;
+        bool cvValid = false;
+        double cvValue = 0.0;
+        QString cvUnit;
+        QString cvAlgorithmVersion;
+    };
+
+    struct TestStageRecord
+    {
+        QString runId;
+        QString stageKey;
+        QString status;
+        qint64 startedAtMs = 0;
+        qint64 endedAtMs = 0;
+        QString measurementDataJson = QStringLiteral("{}");
+        QString resultDataJson = QStringLiteral("{}");
+        QString failureCode;
+        QString message;
+    };
+
     /**
      * @brief 数据库管理器类
      *
@@ -84,6 +117,16 @@ namespace WaterTest
             const std::vector<ElectricValve> &valves,
             const std::vector<FrequencyPump> &pumps);
 
+        bool createTestRun(const TestRunRecord &record);
+        bool saveTestStage(const TestStageRecord &record);
+        bool finishTestRun(const QString &runId, const QString &status,
+                           qint64 endedAtMs, const QString &summary,
+                           bool cvValid = false, double cvValue = 0.0,
+                           const QString &cvUnit = QString(),
+                           const QString &cvAlgorithmVersion = QString());
+        bool queryTestRun(const QString &runId, TestRunRecord &record);
+        std::vector<TestStageRecord> queryTestStages(const QString &runId);
+
         // ========== 数据查询接口 ==========
 
         /**
@@ -125,6 +168,8 @@ namespace WaterTest
             int64_t valveRecords;      // 阀门记录数
             int64_t pumpRecords;       // 泵记录数
             int64_t alarmRecords;      // 报警记录数
+            int64_t testRunRecords;    // 单件测试作业数
+            int64_t testStageRecords;  // 单件测试阶段结果数
             int64_t databaseSizeBytes; // 数据库文件大小（字节）
         };
 

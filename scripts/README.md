@@ -1,192 +1,53 @@
-# Water Test System - 构建脚本说明
+# 构建与启动脚本
 
-本目录包含项目的构建和部署脚本。
+当前 Windows 开发构建统一使用 `build-overview`（Visual Studio 2022 x64），Qt/Snap7 依赖从 `build/vcpkg_installed/x64-windows` 读取。
 
-## 脚本列表
-
-### 1. setup-cache.ps1
-
-设置vcpkg二进制缓存，避免重复编译Qt等大型库。
-
-**使用方法：**
+## 编译
 
 ```powershell
-.\scripts\setup-cache.ps1
+& ./scripts/build.ps1
 ```
 
-**功能：**
-
-- 创建缓存目录 `~\.vcpkg\bincache`
-- 设置环境变量 `VCPKG_BINARY_SOURCES`
-- 永久保存配置（需要时重启终端生效）
-
-**只需运行一次！** 之后vcpkg会自动使用缓存。
-
----
-
-### 2. build.ps1
-
-完整构建项目（首次使用或修改CMakeLists.txt后）。
-
-**使用方法：**
+默认构建 Debug 版，输出 `build-overview/bin/Debug/WaterTestSystem.exe`。Release 构建：
 
 ```powershell
-# 编译Release版本（默认）
-.\scripts\build.ps1
-
-# 编译Debug版本
-.\scripts\build.ps1 -BuildType Debug
+& ./scripts/build.ps1 -BuildType Release
 ```
 
-**功能：**
-
-- 配置CMake
-- 安装vcpkg依赖（使用缓存，不会重复编译Qt）
-- 编译整个项目
-
-**输出：** `build/bin/Release/WaterTestSystem.exe`
-
----
-
-### 3. rebuild.ps1
-
-快速重编译（日常开发使用）。
-
-**使用方法：**
+脚本会配置 CMake 并构建 `WaterTestSystem`，不会清理或删除构建缓存。也可通过 `-Target` 指定目标，例如：
 
 ```powershell
-# 快速编译Release版本
-.\scripts\rebuild.ps1
-
-# 快速编译Debug版本
-.\scripts\rebuild.ps1 -BuildType Debug
+& ./scripts/build.ps1 -BuildType Debug -Target test_overview,test_overview_ui
 ```
 
-**功能：**
+## 运行/调试启动
 
-- 仅编译修改过的源文件
-- 不重新配置CMake
-- 速度最快（几秒钟）
-
-**适用场景：** 修改.cpp/.h文件后重新编译
-
----
-
-### 4. clean.ps1
-
-清理编译产物（保留Qt等依赖库）。
-
-**使用方法：**
+启动已有 Debug 程序：
 
 ```powershell
-.\scripts\clean.ps1
+& ./scripts/run_debug.ps1
 ```
 
-**功能：**
-
-- 删除编译的目标文件
-- 删除CMake缓存
-- **保留** `build/vcpkg_installed` 目录（Qt在这里）
-
-**用途：** 遇到编译问题时清理重建
-
----
-
-### 5. deploy.ps1
-
-打包程序到deploy目录，可直接复制到目标机器。
-
-**使用方法：**
+先编译再启动：
 
 ```powershell
-.\scripts\deploy.ps1
+& ./scripts/run_debug.ps1 -Rebuild
 ```
 
-**功能：**
-
-- 复制可执行文件和所有DLL
-- 复制Qt平台插件
-- 创建配置文件和日志目录
-- 生成启动脚本和使用说明
-
-**输出：** `deploy/` 目录，包含完整的可部署程序
-
----
-
-## 典型工作流程
-
-### 首次使用
+只检查 EXE 和 Qt 插件是否就绪：
 
 ```powershell
-# 1. 设置vcpkg缓存（只需一次）
-.\scripts\setup-cache.ps1
-
-# 2. 完整编译项目
-.\scripts\build.ps1
-
-# 3. 打包部署
-.\scripts\deploy.ps1
+& ./scripts/run_debug.ps1 -CheckOnly
 ```
 
-### 日常开发
+`run_debug.ps1` 调用 `launch_overview.ps1` 设置 Qt 运行环境并启动总览。总览按配置自动连接 PLC；要使用 VS Code 断点调试仍需附加调试器或配置 `launch.json`。
+
+## 测试
 
 ```powershell
-# 修改代码后快速重编译
-.\scripts\rebuild.ps1
-
-# 测试
-.\build\bin\Release\WaterTestSystem.exe
-
-# 部署到deploy目录
-.\scripts\deploy.ps1
+cmake --build build-overview --config Debug --target test_overview test_database test_overview_ui
+ctest --test-dir build-overview -C Debug --output-on-failure
+& ./scripts/test_plc_engineering.ps1
 ```
 
-### 遇到编译问题
-
-```powershell
-# 清理后重建
-.\scripts\clean.ps1
-.\scripts\build.ps1
-```
-
-### 完全重建（很少需要）
-
-```powershell
-# 删除整个build目录
-Remove-Item build -Recurse -Force
-
-# 重新编译（会使用vcpkg缓存，不会重新编译Qt）
-.\scripts\build.ps1
-```
-
----
-
-## 编译时间参考
-
-| 操作 | 时间 | 说明 |
-|------|------|------|
-| setup-cache.ps1 | < 1秒 | 只需运行一次 |
-| build.ps1（首次） | ~30分钟 | 编译Qt等依赖库 |
-| build.ps1（有缓存） | ~5分钟 | 从缓存安装Qt |
-| rebuild.ps1 | 5-30秒 | 只编译修改的文件 |
-| deploy.ps1 | < 10秒 | 复制文件 |
-
----
-
-## 故障排除
-
-### Q: 每次都重新编译Qt？
-
-A: 运行 `.\scripts\setup-cache.ps1` 启用vcpkg缓存
-
-### Q: 编译报错找不到Qt？
-
-A: 运行 `.\scripts\build.ps1` 完整重建
-
-### Q: 修改代码后编译很慢？
-
-A: 使用 `.\scripts\rebuild.ps1` 而不是 `build.ps1`
-
-### Q: 部署的程序无法运行？
-
-A: 检查是否缺少platforms/qwindows.dll插件
+`rebuild.ps1`、`clean.ps1`、`deploy.ps1` 是旧 `build` 目录工作流脚本，尚未迁移至当前目录结构；当前开发请使用上面的入口。`setup-cache.ps1` 仅用于配置 vcpkg 二进制缓存。

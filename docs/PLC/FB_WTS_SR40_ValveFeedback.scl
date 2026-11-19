@@ -1,0 +1,60 @@
+﻿FUNCTION_BLOCK "FB_WTS_SR40_ValveFeedback"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      DeviceHealthy : Bool;
+      DigitalStatus : Array[0..6] of Byte;
+   END_VAR
+
+   VAR_OUTPUT 
+      SR40Ready : Bool;
+      ValveOpenLimit : Array[1..15] of Bool;
+      ValveCloseLimit : Array[1..15] of Bool;
+      ValveState : Array[1..15] of USInt;
+      ValveDataValid : Array[1..15] of Bool;
+   END_VAR
+
+   VAR_TEMP 
+      Index : Int;
+      ByteIndex : Int;
+      BitOffset : Int;
+      StatusByte : Byte;
+      OpenBit : Bool;
+      CloseBit : Bool;
+   END_VAR
+
+
+BEGIN
+	    #SR40Ready := #DeviceHealthy;
+	    
+	    FOR #Index := 1 TO 15 DO
+	        #ByteIndex := (#Index - 1) / 4;
+	        #BitOffset := ((#Index - 1) MOD 4) * 2;
+	        #StatusByte := SHR(IN := #DigitalStatus[#ByteIndex], N := #BitOffset);
+	        #OpenBit := (#StatusByte AND BYTE#16#01) <> BYTE#16#00;
+	        #CloseBit := (#StatusByte AND BYTE#16#02) <> BYTE#16#00;
+	        
+	        #ValveOpenLimit[#Index] := FALSE;
+	        #ValveCloseLimit[#Index] := FALSE;
+	        #ValveDataValid[#Index] := FALSE;
+	        #ValveState[#Index] := 0;
+	        
+	        IF #SR40Ready THEN
+	            #ValveOpenLimit[#Index] := #OpenBit;
+	            #ValveCloseLimit[#Index] := #CloseBit;
+	            #ValveDataValid[#Index] := TRUE;
+	            
+	            IF #OpenBit AND #CloseBit THEN
+	                #ValveState[#Index] := 4;
+	                #ValveDataValid[#Index] := FALSE;
+	            ELSIF #OpenBit THEN
+	                #ValveState[#Index] := 3;
+	            ELSIF #CloseBit THEN
+	                #ValveState[#Index] := 2;
+	            ELSE
+	                #ValveState[#Index] := 1;
+	            END_IF;
+	        END_IF;
+	    END_FOR;
+END_FUNCTION_BLOCK
+

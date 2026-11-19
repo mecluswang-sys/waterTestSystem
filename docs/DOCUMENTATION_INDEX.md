@@ -1,5 +1,7 @@
 # 📖 文档导航指南
 
+> 本导航主体保留了早期 Terminal/Station 架构的历史文档清单，部分路径和任务已过时。当前请以 [水用电磁阀半自动测试系统需求基线](CURRENT_PRODUCT_REQUIREMENTS.md) 为需求入口，以根目录 [README](../README.md) 为构建和运行入口。历史方案仅供追溯，不作为现行实现或验收依据。
+
 ## 🗂️ 项目文档结构
 
 ```
@@ -358,7 +360,7 @@ SUCCESS ✅
 ## 🎯 快速查找表
 
 | 问题 | 文档 | 章节 |
-|------|------|------|
+| ------ | ------ | ------ |
 | 如何快速开始? | QUICK_START.md | 全文 |
 | 物理如何连接? | docs/DEVICE_CONNECTION_SOLUTION.md | 全文 |
 | 怎样部署系统? | docs/DEPLOYMENT_GUIDE.md | 启动系统部分 |
@@ -434,7 +436,7 @@ ARCHITECTURE_UPGRADE_SUMMARY.md
 ## 📞 按需查阅
 
 **我想...** | **看这个** | **用时**
----|---|---
+--- | --- | ---
 快速了解 | FINAL_SUMMARY.md | 5分钟
 立即部署 | QUICK_START.md | 5分钟
 配置硬件 | docs/PHYSICAL_SETUP_GUIDE.md | 15分钟

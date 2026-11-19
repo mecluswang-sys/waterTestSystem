@@ -1,0 +1,442 @@
+TYPE "UDT_WTS_SensorEngineering"
+VERSION : 0.1
+   STRUCT
+   Valid : BOOL;                          // 工程量当前有效；使用数值前必须检查
+   ErrorCode : USINT;                     // 采样、超时、格式、单位或仪表报警原因
+   UnitCode : UINT;                       // 仪表原始单位码
+   NativeValue : REAL;                    // 按仪表原生单位解码的测量值
+   Pressure_kgf_cm2 : REAL;                // 压力工程量，kgf/cm2
+   Temperature_C : REAL;                  // 温度工程量，摄氏度
+   Flow_m3h : REAL;                       // 换算后的体积流量，m3/h
+      ForwardTotal : REAL;
+      ReverseTotal : REAL;
+      NetTotal : REAL;
+      Velocity_ms : REAL;
+      Flow_pct : REAL;
+      EmptyPipe_pct : UINT;
+      EmptyPipeAlarm : BOOL;
+      ExcitationAlarm : BOOL;
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_WTS_RegValveEngineering"
+VERSION : 0.1
+   STRUCT
+      ValveIndex : USINT;
+      Command_pct : REAL;
+      CommandValid : BOOL;
+      Position_pct : REAL;
+      PositionValid : BOOL;
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_WTS_BallValveEngineering"
+VERSION : 0.1
+   STRUCT
+      ValveNumber : USINT;
+      State : USINT;
+      Valid : BOOL;
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_WTS_PipelineEngineering"
+VERSION : 0.1
+   STRUCT
+      Pressure : ARRAY[1..5] OF "UDT_WTS_SensorEngineering";
+      Temperature : "UDT_WTS_SensorEngineering";
+      Flow : "UDT_WTS_SensorEngineering";
+      RegValve : ARRAY[0..1] OF "UDT_WTS_RegValveEngineering";
+      BallValveCount : USINT;
+      BallValve : ARRAY[1..4] OF "UDT_WTS_BallValveEngineering";
+   END_STRUCT;
+END_TYPE
+
+DATA_BLOCK "DB_WTS_Engineering_Total"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Pressure : ARRAY[1..3] OF "UDT_WTS_SensorEngineering";
+      RegValve : "UDT_WTS_RegValveEngineering";
+      BallValve : ARRAY[1..5] OF "UDT_WTS_BallValveEngineering";
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_Engineering_DN25"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_PipelineEngineering";
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_Engineering_DN50"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_PipelineEngineering";
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_Engineering_DN100"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_PipelineEngineering";
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_RegisterFloat" : REAL
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR_INPUT
+      LowWord : WORD;
+      HighWord : WORD;
+   END_VAR
+   VAR_OUTPUT
+      Valid : BOOL;
+   END_VAR
+   VAR_TEMP
+      Bits : DWORD;
+      FloatValue AT Bits : REAL;
+   END_VAR
+BEGIN
+   #Bits := SHL(IN := WORD_TO_DWORD(#HighWord), N := 16) OR WORD_TO_DWORD(#LowWord);
+   #Valid := (#Bits AND DWORD#16#7F800000) <> DWORD#16#7F800000;
+   #FC_WTS_RegisterFloat := 0.0;
+   IF #Valid THEN
+      #FC_WTS_RegisterFloat := #FloatValue;
+   END_IF;
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_WTS_SensorEngineering"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Kind : USINT;
+      InputData : "UDT_WTS_RS485_DeviceRaw";
+   END_VAR
+   VAR_OUTPUT
+      Data : "UDT_WTS_SensorEngineering";
+   END_VAR
+   VAR
+      PollPrev : BOOL;
+      SeenInvalid : BOOL;
+      SeenSample : BOOL;
+      AgeTimer : TON;
+   END_VAR
+   VAR_TEMP
+      NewSample : BOOL;
+      RequiredWords : UINT;
+      UnitFactor : REAL;
+      UnitValid : BOOL;
+      FormatValid : BOOL;
+      FloatValid : BOOL;
+      Gain : REAL;
+      Offset : REAL;
+      Divisor : REAL;
+      Index : INT;
+      Values : ARRAY[0..5] OF REAL;
+   END_VAR
+BEGIN
+   // 每次调用先清空输出，防止当前样本无效时继续显示上一笔旧工程值。
+   #Data.Valid := FALSE;
+   #Data.ErrorCode := 0;
+   #Data.UnitCode := 0;
+   #Data.NativeValue := 0.0;
+   #Data.Pressure_kgf_cm2 := 0.0;
+   #Data.Temperature_C := 0.0;
+   #Data.Flow_m3h := 0.0;
+   #Data.ForwardTotal := 0.0;
+   #Data.ReverseTotal := 0.0;
+   #Data.NetTotal := 0.0;
+   #Data.Velocity_ms := 0.0;
+   #Data.Flow_pct := 0.0;
+   #Data.EmptyPipe_pct := 0;
+   #Data.EmptyPipeAlarm := FALSE;
+   #Data.ExcitationAlarm := FALSE;
+
+   // 需要先观察到 PollOk=FALSE，再观察到 TRUE，才把成功事务认作新样本。
+   // 采集 FB 在每笔请求发起时清 PollOk，成功复制数据后再置 TRUE。
+   IF NOT #InputData.PollOk THEN
+      #SeenInvalid := TRUE;
+   END_IF;
+   #NewSample := #SeenInvalid AND
+      #InputData.PollOk AND NOT #PollPrev;
+   #PollPrev := #InputData.PollOk;
+   IF #NewSample THEN
+      #SeenSample := TRUE;
+   END_IF;
+   // 24 个 Modbus 任务串行轮询，单笔响应超时 1 秒，完整一轮最坏约 26.4 秒；
+   // 新鲜度限值设为 30 秒，覆盖正常轮询周期，同时仍能发现轮询停止。
+   #AgeTimer(IN := #SeenSample AND NOT #NewSample, PT := T#30s);
+
+   IF NOT #InputData.PollOk OR NOT #SeenSample THEN
+      #Data.ErrorCode := 2;
+      RETURN;
+   END_IF;
+   IF #AgeTimer.Q THEN
+      #Data.ErrorCode := 3;
+      RETURN;
+   END_IF;
+
+   // Kind: 1=高精度大表压力，2=整数小表压力，3=温度，4=流量。
+   CASE #Kind OF
+      1: #RequiredWords := 17;
+      2, 3: #RequiredWords := 7;
+      4: #RequiredWords := 18;
+      ELSE
+         #Data.ErrorCode := 5;
+         RETURN;
+   END_CASE;
+   IF (#InputData.WordCount < #RequiredWords) OR (#InputData.WordCount > 24) THEN
+      #Data.ErrorCode := 4;
+      RETURN;
+   END_IF;
+
+   #FormatValid := TRUE;
+   #UnitValid := TRUE;
+   #UnitFactor := 0.0;
+   CASE #Kind OF
+      1:
+         #Data.UnitCode := WORD_TO_UINT(#InputData.Raw[9]);
+         #Data.NativeValue := "FC_WTS_RegisterFloat"(
+            LowWord := #InputData.Raw[2], HighWord := #InputData.Raw[3], Valid => #FloatValid);
+         #FormatValid := #FloatValid;
+         #Gain := "FC_WTS_RegisterFloat"(
+            LowWord := #InputData.Raw[15], HighWord := #InputData.Raw[16], Valid => #FloatValid);
+         #FormatValid := #FormatValid AND #FloatValid;
+         #Offset := "FC_WTS_RegisterFloat"(
+            LowWord := #InputData.Raw[13], HighWord := #InputData.Raw[14], Valid => #FloatValid);
+         #FormatValid := #FormatValid AND #FloatValid AND
+            (ABS(#Data.NativeValue) <= 1.0E20) AND
+            (ABS(#Gain) > 0.0) AND (ABS(#Gain) <= 1.0E10) AND (ABS(#Offset) <= 1.0E20);
+         #UnitValid := #Data.UnitCode = 10;
+         IF #FormatValid AND #UnitValid THEN
+            #Data.Pressure_kgf_cm2 := #Data.NativeValue * #Gain + #Offset;
+         END_IF;
+      2, 3:
+         #Data.UnitCode := WORD_TO_UINT(#InputData.Raw[2]);
+         #FormatValid := #InputData.Raw[3] <= WORD#4;
+         #Divisor := 1.0;
+         IF #FormatValid THEN
+            FOR #Index := 1 TO WORD_TO_INT(#InputData.Raw[3]) DO
+               #Divisor := #Divisor * 10.0;
+            END_FOR;
+            #Data.NativeValue := INT_TO_REAL(WORD_TO_INT(#InputData.Raw[4])) / #Divisor;
+         END_IF;
+         IF #Kind = 3 THEN
+            CASE #Data.UnitCode OF
+               20: #Data.Temperature_C := #Data.NativeValue;
+               22: #Data.Temperature_C := (#Data.NativeValue - 32.0) / 1.8;
+               ELSE #UnitValid := FALSE;
+            END_CASE;
+         ELSE
+            #UnitValid := #Data.UnitCode = 5;
+            IF #FormatValid AND #UnitValid THEN
+               #Data.Pressure_kgf_cm2 := #Data.NativeValue;
+            END_IF;
+         END_IF;
+      4:
+         #Data.UnitCode := WORD_TO_UINT(#InputData.Raw[15]);
+         FOR #Index := 0 TO 2 DO
+            #Values[#Index] := "FC_WTS_RegisterFloat"(
+               LowWord := #InputData.Raw[#Index * 2 + 1],
+               HighWord := #InputData.Raw[#Index * 2], Valid => #FloatValid);
+            #FormatValid := #FormatValid AND #FloatValid AND (ABS(#Values[#Index]) <= 1.0E20);
+         END_FOR;
+         FOR #Index := 3 TO 5 DO
+            #Values[#Index] := "FC_WTS_RegisterFloat"(
+               LowWord := #InputData.Raw[#Index * 2 + 3],
+               HighWord := #InputData.Raw[#Index * 2 + 2], Valid => #FloatValid);
+            #FormatValid := #FormatValid AND #FloatValid AND (ABS(#Values[#Index]) <= 1.0E20);
+         END_FOR;
+         #Data.ForwardTotal := #Values[0];
+         #Data.ReverseTotal := #Values[1];
+         #Data.NetTotal := #Values[2];
+         #Data.NativeValue := #Values[3];
+         #Data.Velocity_ms := #Values[4];
+         #Data.Flow_pct := #Values[5];
+         #Data.EmptyPipe_pct := WORD_TO_UINT(#InputData.Raw[14]);
+         #Data.EmptyPipeAlarm := #InputData.Raw[16] <> WORD#0;
+         #Data.ExcitationAlarm := #InputData.Raw[17] <> WORD#0;
+         CASE #Data.UnitCode OF
+            0: #UnitFactor := 0.001;
+            1: #UnitFactor := 0.06;
+            2: #UnitFactor := 3.6;
+            3: #UnitFactor := 1.0;
+            4: #UnitFactor := 60.0;
+            5: #UnitFactor := 3600.0;
+            ELSE #UnitValid := FALSE;
+         END_CASE;
+         IF #FormatValid AND #UnitValid THEN
+            #Data.Flow_m3h := #Data.NativeValue * #UnitFactor;
+         END_IF;
+   END_CASE;
+
+   IF NOT #FormatValid THEN
+      #Data.ErrorCode := 5;
+   ELSIF NOT #UnitValid THEN
+      #Data.ErrorCode := 6;
+   ELSIF #Data.EmptyPipeAlarm OR #Data.ExcitationAlarm THEN
+      #Data.ErrorCode := 7;
+   ELSE
+      #Data.Valid := TRUE;
+   END_IF;
+END_FUNCTION_BLOCK
+
+FUNCTION "FC_WTS_RegValveEngineering" : "UDT_WTS_RegValveEngineering"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      ValveIndex : INT;
+      InputData : "UDT_WTS_RegValveAnalogIO";
+   END_VAR
+   VAR_TEMP
+      CommandPct : REAL;
+      Permit : BOOL;
+   END_VAR
+BEGIN
+   #FC_WTS_RegValveEngineering.ValveIndex := INT_TO_USINT(#ValveIndex);
+   #FC_WTS_RegValveEngineering.Command_pct := 0.0;
+   #FC_WTS_RegValveEngineering.CommandValid := FALSE;
+   #FC_WTS_RegValveEngineering.Position_pct := 0.0;
+   #FC_WTS_RegValveEngineering.PositionValid := FALSE;
+   IF (#ValveIndex < 0) OR (#ValveIndex > 6) THEN
+      RETURN;
+   END_IF;
+   IF #ValveIndex < 4 THEN
+      #CommandPct := (#InputData.AO_Command_mA[#ValveIndex] - 4.0) * 6.25;
+      #Permit := #InputData.AO_Valid[0] AND #InputData.AO_Valid[1] AND
+         #InputData.AO_Valid[2] AND #InputData.AO_Valid[3];
+   ELSE
+      #CommandPct := (#InputData.SR40_AO_Command_mA[#ValveIndex - 4] - 4.0) * 6.25;
+      #Permit := #InputData.SR40_AO_UpdatePermit;
+   END_IF;
+   IF #InputData.AO_UsePercent[#ValveIndex] THEN
+      #CommandPct := #InputData.AO_Command_pct[#ValveIndex];
+   END_IF;
+   IF (#CommandPct >= 0.0) AND (#CommandPct <= 100.0) THEN
+      #FC_WTS_RegValveEngineering.Command_pct := #CommandPct;
+      #FC_WTS_RegValveEngineering.CommandValid := #Permit;
+   END_IF;
+   #FC_WTS_RegValveEngineering.PositionValid := #InputData.AI_Valid[#ValveIndex];
+   IF #InputData.AI_Valid[#ValveIndex] THEN
+      #FC_WTS_RegValveEngineering.Position_pct := #InputData.AI_Position_pct[#ValveIndex];
+   END_IF;
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_WTS_PipelineEngineering"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      PressureRaw : ARRAY[1..5] OF "UDT_WTS_RS485_DeviceRaw";
+      TemperatureRaw : "UDT_WTS_RS485_DeviceRaw";
+      FlowRaw : "UDT_WTS_RS485_DeviceRaw";
+   END_VAR
+   VAR_IN_OUT
+      Data : "UDT_WTS_PipelineEngineering";
+   END_VAR
+   VAR
+      Pressure : ARRAY[1..5] OF "FB_WTS_SensorEngineering";
+      Temperature : "FB_WTS_SensorEngineering";
+      Flow : "FB_WTS_SensorEngineering";
+   END_VAR
+   VAR_TEMP
+      Index : INT;
+   END_VAR
+BEGIN
+   // DN25/DN50/DN100 的 5 个压力点均为高精度大表格式。
+   FOR #Index := 1 TO 5 DO
+      #Pressure[#Index](
+         Kind := 1, InputData := #PressureRaw[#Index], Data => #Data.Pressure[#Index]);
+   END_FOR;
+   #Temperature(
+      Kind := 3, InputData := #TemperatureRaw, Data => #Data.Temperature);
+   #Flow(
+      Kind := 4, InputData := #FlowRaw, Data => #Data.Flow);
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_EngineeringData"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      TotalPressure : ARRAY[1..3] OF "FB_WTS_SensorEngineering";
+      DN25 : "FB_WTS_PipelineEngineering";
+      DN50 : "FB_WTS_PipelineEngineering";
+      DN100 : "FB_WTS_PipelineEngineering";
+   END_VAR
+   VAR_TEMP
+      Index : INT;
+      Kind : USINT;
+   END_VAR
+BEGIN
+   // 总路 1..3 按相同索引读取原始 DB 并写入工程量 DB：
+   // P1=站号1大表(Kind 1)，P2=站号2小表(Kind 2)，P3=站号3大表(Kind 1)。
+   // 本循环每扫描执行；只有原始记录 PollOk 且样本未超时，输出 Valid 才会为 TRUE。
+   FOR #Index := 1 TO 3 DO
+      #Kind := 1;
+      IF #Index = 2 THEN
+         #Kind := 2;
+      END_IF;
+      #TotalPressure[#Index](
+         Kind := #Kind,
+         InputData := "DB_WTS_RS485_Total".Pressure[#Index],
+         Data => "DB_WTS_Engineering_Total".Pressure[#Index]);
+   END_FOR;
+
+   // 支路压力、温度和流量分别从各自 RS485 分组 DB 转成工程量，写回同区 Data。
+   #DN25(
+      PressureRaw := "DB_WTS_RS485_DN25".Pressure,
+      TemperatureRaw := "DB_WTS_RS485_DN25".Temperature,
+      FlowRaw := "DB_WTS_RS485_DN25".Flow, Data := "DB_WTS_Engineering_DN25".Data);
+   #DN50(
+      PressureRaw := "DB_WTS_RS485_DN50".Pressure,
+      TemperatureRaw := "DB_WTS_RS485_DN50".Temperature,
+      FlowRaw := "DB_WTS_RS485_DN50".Flow, Data := "DB_WTS_Engineering_DN50".Data);
+   #DN100(
+      PressureRaw := "DB_WTS_RS485_DN100".Pressure,
+      TemperatureRaw := "DB_WTS_RS485_DN100".Temperature,
+      FlowRaw := "DB_WTS_RS485_DN100".Flow, Data := "DB_WTS_Engineering_DN100".Data);
+
+   "DB_WTS_Engineering_Total".RegValve := "FC_WTS_RegValveEngineering"(
+      ValveIndex := 0, InputData := "DB_WTS_RegValveAnalogIO".Data);
+   FOR #Index := 0 TO 1 DO
+      "DB_WTS_Engineering_DN25".Data.RegValve[#Index] := "FC_WTS_RegValveEngineering"(
+         ValveIndex := #Index + 1, InputData := "DB_WTS_RegValveAnalogIO".Data);
+      "DB_WTS_Engineering_DN50".Data.RegValve[#Index] := "FC_WTS_RegValveEngineering"(
+         ValveIndex := #Index + 3, InputData := "DB_WTS_RegValveAnalogIO".Data);
+      "DB_WTS_Engineering_DN100".Data.RegValve[#Index] := "FC_WTS_RegValveEngineering"(
+         ValveIndex := #Index + 5, InputData := "DB_WTS_RegValveAnalogIO".Data);
+   END_FOR;
+   FOR #Index := 1 TO 5 DO
+      "DB_WTS_Engineering_Total".BallValve[#Index].ValveNumber := INT_TO_USINT(#Index);
+      "DB_WTS_Engineering_Total".BallValve[#Index].State := "DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index];
+      "DB_WTS_Engineering_Total".BallValve[#Index].Valid := "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Index];
+   END_FOR;
+   "DB_WTS_Engineering_DN25".Data.BallValveCount := 3;
+   "DB_WTS_Engineering_DN50".Data.BallValveCount := 3;
+   "DB_WTS_Engineering_DN100".Data.BallValveCount := 4;
+   FOR #Index := 1 TO 3 DO
+      "DB_WTS_Engineering_DN25".Data.BallValve[#Index].ValveNumber := INT_TO_USINT(#Index + 5);
+      "DB_WTS_Engineering_DN25".Data.BallValve[#Index].State := "DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index + 5];
+      "DB_WTS_Engineering_DN25".Data.BallValve[#Index].Valid := "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Index + 5];
+      "DB_WTS_Engineering_DN50".Data.BallValve[#Index].ValveNumber := INT_TO_USINT(#Index + 8);
+      "DB_WTS_Engineering_DN50".Data.BallValve[#Index].State := "DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index + 8];
+      "DB_WTS_Engineering_DN50".Data.BallValve[#Index].Valid := "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Index + 8];
+   END_FOR;
+   "DB_WTS_Engineering_DN25".Data.BallValve[4].ValveNumber := 0;
+   "DB_WTS_Engineering_DN25".Data.BallValve[4].State := 0;
+   "DB_WTS_Engineering_DN25".Data.BallValve[4].Valid := FALSE;
+   "DB_WTS_Engineering_DN50".Data.BallValve[4].ValveNumber := 0;
+   "DB_WTS_Engineering_DN50".Data.BallValve[4].State := 0;
+   "DB_WTS_Engineering_DN50".Data.BallValve[4].Valid := FALSE;
+   FOR #Index := 1 TO 4 DO
+      "DB_WTS_Engineering_DN100".Data.BallValve[#Index].ValveNumber := INT_TO_USINT(#Index + 11);
+      "DB_WTS_Engineering_DN100".Data.BallValve[#Index].State := "DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index + 11];
+      "DB_WTS_Engineering_DN100".Data.BallValve[#Index].Valid := "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Index + 11];
+   END_FOR;
+END_FUNCTION_BLOCK

@@ -1,0 +1,138 @@
+﻿TYPE "UDT_WTS_RegValveAnalogIO"
+VERSION : 0.1
+   STRUCT
+      AOEnable : Bool;
+      ValveGroup : Array[0..6] of USInt;
+      AO_Command_mA : Array[0..3] of Real;
+      AO_RawAt4mA : Array[0..3] of Int;
+      AO_RawAt20mA : Array[0..3] of Int;
+      AO_RawOut : Array[0..3] of Int;
+      AO_Valid : Array[0..3] of Bool;
+      SR40_AO_Command_mA : Array[0..2] of Real;
+      SR40_AO_CommandValid : Array[0..2] of Bool;
+      SR40_AO_UpdatePermit : Bool;
+      AI_RawIn : Array[0..6] of Int;
+      AI_RawAt4mA : Array[0..6] of Int;
+      AI_RawAt20mA : Array[0..6] of Int;
+      AI_Current_mA : Array[0..6] of Real;
+      AI_Position_pct : Array[0..6] of Real;
+      AI_Valid : Array[0..6] of Bool;
+      SR40_AO_Available : Bool;
+      SR40_AO_RawAt4mA : Array[0..2] of Int;
+      SR40_AO_RawAt20mA : Array[0..2] of Int;
+      SR40_AO_RawOut : Array[0..2] of Int;
+      AO_UsePercent : Array[0..6] of Bool;
+      AO_Command_pct : Array[0..6] of Real;
+   END_STRUCT;
+
+END_TYPE
+
+FUNCTION_BLOCK "FB_WTS_RegValveAnalogIO"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_OUTPUT 
+      AO_RawOut : Array[0..3] of Int;
+      AO_UpdatePermit : Bool;
+      AO_Valid : Array[0..3] of Bool;
+      AI_Current_mA : Array[0..6] of Real;
+      AI_Position_pct : Array[0..6] of Real;
+      AI_Valid : Array[0..6] of Bool;
+   END_VAR
+
+   VAR_IN_OUT 
+      IOData : "UDT_WTS_RegValveAnalogIO";
+   END_VAR
+
+   VAR_TEMP 
+      Index : Int;
+      RawSpan : Real;
+      RawValue : Real;
+      Command_mA : Real;
+      AllAOValid : Bool;
+      AllSR40Valid : Bool;
+   END_VAR
+
+
+BEGIN
+	    #AllAOValid := #IOData.AOEnable;
+	    
+	    FOR #Index := 0 TO 3 DO
+	        #AO_RawOut[#Index] := 0;
+	        #AO_Valid[#Index] := FALSE;
+	        #RawSpan := INT_TO_REAL(#IOData.AO_RawAt20mA[#Index] - #IOData.AO_RawAt4mA[#Index]);
+	        #Command_mA := #IOData.AO_Command_mA[#Index];
+	        
+	        IF #IOData.AO_UsePercent[#Index] THEN
+	            #Command_mA := -1.0;
+	            IF (#IOData.AO_Command_pct[#Index] >= 0.0) AND
+	                (#IOData.AO_Command_pct[#Index] <= 100.0) THEN
+	                #Command_mA := 4.0 + #IOData.AO_Command_pct[#Index] * 0.16;
+	            END_IF;
+	        END_IF;
+	        
+	        IF #IOData.AOEnable AND
+	            (#IOData.AO_RawAt20mA[#Index] > #IOData.AO_RawAt4mA[#Index]) AND
+	            (#Command_mA >= 4.0) AND (#Command_mA <= 20.0) THEN
+	            #RawValue := INT_TO_REAL(#IOData.AO_RawAt4mA[#Index]) +
+	            ((#Command_mA - 4.0) * #RawSpan / 16.0);
+	            #AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
+	            #AO_Valid[#Index] := TRUE;
+	        ELSE
+	            #AllAOValid := FALSE;
+	        END_IF;
+	        
+	        #IOData.AO_RawOut[#Index] := #AO_RawOut[#Index];
+	        #IOData.AO_Valid[#Index] := #AO_Valid[#Index];
+	    END_FOR;
+	    
+	    #AllSR40Valid := #IOData.AOEnable AND #IOData.SR40_AO_Available;
+	    FOR #Index := 0 TO 2 DO
+	        #IOData.SR40_AO_CommandValid[#Index] := FALSE;
+	        #IOData.SR40_AO_RawOut[#Index] := 0;
+	        #Command_mA := #IOData.SR40_AO_Command_mA[#Index];
+	        IF #IOData.AO_UsePercent[#Index + 4] THEN
+	            #Command_mA := -1.0;
+	            IF (#IOData.AO_Command_pct[#Index + 4] >= 0.0) AND
+	                (#IOData.AO_Command_pct[#Index + 4] <= 100.0) THEN
+	                #Command_mA := 4.0 + #IOData.AO_Command_pct[#Index + 4] * 0.16;
+	            END_IF;
+	        END_IF;
+	        IF #IOData.AOEnable AND #IOData.SR40_AO_Available AND
+	            (#IOData.SR40_AO_RawAt4mA[#Index] >= 0) AND
+	            (#IOData.SR40_AO_RawAt20mA[#Index] > #IOData.SR40_AO_RawAt4mA[#Index]) AND
+	            (#Command_mA >= 4.0) AND (#Command_mA <= 20.0) THEN
+	            #RawSpan := INT_TO_REAL(#IOData.SR40_AO_RawAt20mA[#Index]) -
+	            INT_TO_REAL(#IOData.SR40_AO_RawAt4mA[#Index]);
+	            #RawValue := INT_TO_REAL(#IOData.SR40_AO_RawAt4mA[#Index]) +
+	            ((#Command_mA - 4.0) * #RawSpan / 16.0);
+	            #IOData.SR40_AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
+	            #IOData.SR40_AO_CommandValid[#Index] := TRUE;
+	        ELSE
+	            #AllSR40Valid := FALSE;
+	        END_IF;
+	    END_FOR;
+	    #IOData.SR40_AO_UpdatePermit := #AllSR40Valid;
+	    
+	    FOR #Index := 0 TO 6 DO
+	        #AI_Current_mA[#Index] := 0.0;
+	        #AI_Position_pct[#Index] := 0.0;
+	        #AI_Valid[#Index] := FALSE;
+	        #RawSpan := INT_TO_REAL(#IOData.AI_RawAt20mA[#Index] - #IOData.AI_RawAt4mA[#Index]);
+	        
+	        IF (#IOData.AI_RawAt20mA[#Index] > #IOData.AI_RawAt4mA[#Index]) AND
+	            (#IOData.AI_RawIn[#Index] >= #IOData.AI_RawAt4mA[#Index]) AND
+	            (#IOData.AI_RawIn[#Index] <= #IOData.AI_RawAt20mA[#Index]) THEN
+	            #RawValue := INT_TO_REAL(#IOData.AI_RawIn[#Index] - #IOData.AI_RawAt4mA[#Index]);
+	            #AI_Current_mA[#Index] := 4.0 + (#RawValue * 16.0 / #RawSpan);
+	            #AI_Position_pct[#Index] := #RawValue * 100.0 / #RawSpan;
+	            #AI_Valid[#Index] := TRUE;
+	        END_IF;
+	        
+	        #IOData.AI_Current_mA[#Index] := #AI_Current_mA[#Index];
+	        #IOData.AI_Position_pct[#Index] := #AI_Position_pct[#Index];
+	        #IOData.AI_Valid[#Index] := #AI_Valid[#Index];
+	    END_FOR;
+	    
+	    #AO_UpdatePermit := #AllAOValid;
+END_FUNCTION_BLOCK
+

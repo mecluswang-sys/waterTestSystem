@@ -4,6 +4,7 @@
  */
 
 #include "DatabaseManager.h"
+#include "TestRunStore.h"
 #include <QSqlQuery>
 #include <QSqlError>
 #include <QVariant>
@@ -165,7 +166,6 @@ namespace WaterTest
         QString createValveIndex = "CREATE INDEX IF NOT EXISTS idx_valve_timestamp ON valve_history(timestamp)";
         QString createPumpIndex = "CREATE INDEX IF NOT EXISTS idx_pump_timestamp ON pump_history(timestamp)";
         QString createAlarmIndex = "CREATE INDEX IF NOT EXISTS idx_alarm_timestamp ON alarm_history(timestamp)";
-
         // 执行所有SQL语句
         QStringList sqlStatements = {
             createPressureTable,
@@ -187,7 +187,7 @@ namespace WaterTest
             }
         }
 
-        return true;
+        return Internal::createTestRunTables(m_database, m_lastError);
     }
 
     bool DatabaseManager::executeSql(const QString &sql)
@@ -610,8 +610,17 @@ namespace WaterTest
         if (query.next())
             stats.alarmRecords = query.value(0).toLongLong();
 
+        query.exec("SELECT COUNT(*) FROM test_runs");
+        if (query.next())
+            stats.testRunRecords = query.value(0).toLongLong();
+
+        query.exec("SELECT COUNT(*) FROM test_stage_results");
+        if (query.next())
+            stats.testStageRecords = query.value(0).toLongLong();
+
         stats.totalRecords = stats.pressureRecords + stats.flowRecords +
-                             stats.valveRecords + stats.pumpRecords + stats.alarmRecords;
+                             stats.valveRecords + stats.pumpRecords + stats.alarmRecords +
+                             stats.testRunRecords + stats.testStageRecords;
 
         // 获取数据库文件大小
         QFileInfo fileInfo(QString::fromStdString(m_dbPath));

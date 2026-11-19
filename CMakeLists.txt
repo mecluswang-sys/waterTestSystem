@@ -15,10 +15,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 # 查找Qt6
-find_package(Qt6 COMPONENTS Core Widgets Svg Sql Network SerialPort REQUIRED)
-
-# 查找SQLite3
-find_package(unofficial-sqlite3 CONFIG REQUIRED)
+find_package(Qt6 COMPONENTS Core Widgets Svg Sql REQUIRED)
 
 # 查找Snap7库
 find_package(snap7 CONFIG)
@@ -50,33 +47,23 @@ endif()
 # 包含目录
 include_directories(
     ${PROJECT_SOURCE_DIR}/include
-    ${PROJECT_SOURCE_DIR}/examples
 )
 
 # 源文件
 set(SOURCES
     src/main.cpp
-    src/DeviceManager.cpp
-    src/DataLogger.cpp
     src/ConfigManager.cpp
     src/DatabaseManager.cpp
-    src/DataPipelineManager.cpp
-    src/PipelineTopology.cpp
-    src/NetworkProtocol.cpp
-    src/TerminalServer.cpp
-    src/StationClient.cpp
+    src/TestRunStore.cpp
+    include/TestRunStore.h
     resources/styles.qrc
-    src/gui/MainWindow.cpp
-    src/gui/MonitorPanel.cpp
-    src/gui/ConfigDialog.cpp
-    src/gui/PreparationPanel.cpp
-    src/gui/Station1Panel.cpp
-    include/gui/SvgPipeFlowItem.h
-    src/gui/TickedSlider.cpp
-    examples/PumpWidget.cpp
+    src/gui/PipelineOverview.cpp
+    src/gui/OverviewWorker.cpp
+    include/gui/OverviewWorker.h
+    include/gui/PipelineOverview.h
 )
 
-# Snap7可用时使用真实PLC实现，否则回退到stub实现      src/gui/AutoTestPanel.cpp
+# Snap7可用时使用真实PLC实现，否则回退到stub实现
 if(SNAP7_AVAILABLE)
     list(APPEND SOURCES src/S7PLCClient.cpp)
 else()
@@ -86,30 +73,45 @@ endif()
 # 头文件
 set(HEADERS
     include/S7PLCClient.h
-    include/DeviceManager.h
-    include/DataLogger.h
     include/ConfigManager.h
     include/DatabaseManager.h
     include/DeviceTypes.h
-    include/DataPipeline.h
-    include/DataPipelineManager.h
-    include/PipelineTopology.h
-    include/NetworkProtocol.h
-    include/TerminalServer.h
-    include/StationClient.h
-    include/gui/MainWindow.h
-    include/gui/MonitorPanel.h
-    include/gui/ConfigDialog.h
-    include/gui/PreparationPanel.h
-    include/gui/Station1Panel.h
-    include/gui/ElectricValveItem.h
-    include/gui/RegulatingValveItem.h
-    include/gui/TickedSlider.h
-    examples/PumpWidget.h
+    include/OverviewData.h
 )
 
 # 创建可执行文件
 add_executable(${PROJECT_NAME} ${SOURCES} ${HEADERS})
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_overview tests/test_overview_contract.cpp)
+    set_target_properties(test_overview PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    add_test(NAME overview_contract COMMAND test_overview)
+
+    add_executable(test_database tests/test_database.cpp src/DatabaseManager.cpp src/TestRunStore.cpp)
+    target_sources(test_database PRIVATE include/TestRunStore.h)
+    set_target_properties(test_database PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_link_libraries(test_database PRIVATE Qt6::Core Qt6::Sql)
+    add_test(NAME database_test_runs COMMAND test_database)
+
+    add_executable(test_overview_ui tests/test_overview_ui.cpp src/gui/PipelineOverview.cpp
+        src/gui/OverviewWorker.cpp include/gui/OverviewWorker.h include/gui/PipelineOverview.h
+        src/S7PLCClient_stub.cpp src/ConfigManager.cpp
+        src/DatabaseManager.cpp src/TestRunStore.cpp include/TestRunStore.h resources/styles.qrc)
+    target_link_libraries(test_overview_ui PRIVATE Qt6::Core Qt6::Widgets Qt6::Svg Qt6::Sql)
+    target_compile_definitions(test_overview_ui PRIVATE WATERTEST_OVERVIEW_TEST)
+    if(MSVC)
+        target_compile_options(test_overview_ui PRIVATE /utf-8)
+    endif()
+    add_test(NAME overview_ui COMMAND test_overview_ui)
+    set_tests_properties(overview_ui PROPERTIES TIMEOUT 20)
+    if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/build/vcpkg_installed/x64-windows/debug/bin")
+        set_tests_properties(database_test_runs overview_ui PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${CMAKE_SOURCE_DIR}/build/vcpkg_installed/x64-windows/debug/bin;PATH=path_list_prepend:${CMAKE_SOURCE_DIR}/build/vcpkg_installed/x64-windows/bin")
+        set_tests_properties(database_test_runs overview_ui PROPERTIES ENVIRONMENT
+            "QT_PLUGIN_PATH=${CMAKE_SOURCE_DIR}/build/vcpkg_installed/x64-windows/debug/Qt6/plugins")
+    endif()
+endif()
 
 # 真实Snap7实现需要启用头文件分支
 if(SNAP7_AVAILABLE)
@@ -127,19 +129,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     Qt6::Widgets
     Qt6::Svg
     Qt6::Sql
-    Qt6::Network
-    Qt6::SerialPort
-    unofficial::sqlite3::sqlite3
 )
-
-# Modbus 调试小工具（串口）
-#add_executable(modbus_reader src/tools/ModbusRead.cpp)
-#target_link_libraries(modbus_reader PRIVATE Qt6::Core Qt6::SerialPort)
-
-#if(WIN32)
-#    # 控制台程序，便于输出读数
-#    set_target_properties(modbus_reader PROPERTIES WIN32_EXECUTABLE FALSE)
-#endif()
 
 # 链接Snap7库
 if(snap7_FOUND)
@@ -150,41 +140,8 @@ else()
     message(WARNING "Snap7 library not found, linking may fail!")
 endif()
 
-# PLC压力读取示例（控制台）
-# Temporarily disabled - snap7 not available
-#add_executable(plc_pressure_reader
-#    examples/read_pressure_from_plc.cpp
-#    src/S7PLCClient.cpp
-#    src/ConfigManager.cpp
-#)
-#
-#if(snap7_FOUND)
-#    target_link_libraries(plc_pressure_reader PRIVATE snap7::snap7)
-#elseif(SNAP7_LIBRARY)
-#    target_link_libraries(plc_pressure_reader PRIVATE ${SNAP7_LIBRARY})
-#else()
-#    message(WARNING "Snap7 library not found for plc_pressure_reader, linking may fail!")
-#endif()
-#
-# 通用DB探针（控制台）
-# Temporarily disabled - snap7 not available
-#add_executable(s7peek_db
-#    examples/s7peek_db.cpp
-#    src/S7PLCClient.cpp
-#    src/ConfigManager.cpp
-#)
-#
-#if(snap7_FOUND)
-#    target_link_libraries(s7peek_db PRIVATE snap7::snap7)
-#elseif(SNAP7_LIBRARY)
-#    target_link_libraries(s7peek_db PRIVATE ${SNAP7_LIBRARY})
-#else()
-#    message(WARNING "Snap7 library not found for s7peek_db, linking may fail!")
-#endif()
-
 # Windows特定设置
 if(WIN32)
-    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 winmm)
     # GUI应用程序（不显示控制台）
     set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()

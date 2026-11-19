@@ -4,7 +4,6 @@
   "description": "Water Medium Electromagnetic Valve Test System - PC Host",
   "dependencies": [
     "snap7",
-    "sqlite3",
     "qtsvg",
     {
       "name": "qtbase",
@@ -12,18 +11,9 @@
       "features": [
         "gui",
         "widgets",
-        "network",
         "sql",
         "sql-sqlite"
       ]
-    },
-    {
-      "name": "qtcharts",
-      "default-features": false
-    },
-    {
-      "name": "qtserialport",
-      "default-features": false
     }
   ],
   "builtin-baseline": "903956eff7cb94774a9e805ff573c000afc43e3e"
