@@ -491,27 +491,35 @@ namespace WaterTest
                         const int pumpIndex = device.number - 1;
                         if (raw[362] != 0)
                         {
-                            const quint8 stateBits = raw[352 + pumpIndex];
-                            const bool running = (stateBits & 0x01u) != 0;
-                            const bool fault = (stateBits & 0x02u) != 0;
-                            const float frequency = overviewReal(raw + 354 + pumpIndex * 4);
-                            if (std::isfinite(frequency) && frequency >= 0.0f && frequency <= 50.0f)
+                            // Buffer[362] bit0=泵1，bit1=泵2；只显示当前设备已确认的映射。
+                            if ((raw[362] & (1 << pumpIndex)) != 0)
                             {
-                                item->reading = QString::number(frequency, 'f', 1) + QStringLiteral(" Hz");
-                                item->color = fault ? QColor("#c43e36") : running ? QColor("#16845b")
-                                                                                  : QColor("#84939a");
+                                const quint8 stateBits = raw[352 + pumpIndex];
+                                const bool running = (stateBits & 0x01u) != 0;
+                                const bool fault = (stateBits & 0x02u) != 0;
+                                const float frequency = overviewReal(raw + 354 + pumpIndex * 4);
+                                if (std::isfinite(frequency) && frequency >= 0.0f && frequency <= 50.0f)
+                                {
+                                    item->reading = QString::number(frequency, 'f', 1) + QStringLiteral(" Hz");
+                                    item->color = fault ? QColor("#c43e36") : running ? QColor("#16845b")
+                                                                                      : QColor("#84939a");
+                                }
+                                item->detail = fault ? QStringLiteral("故障") : running ? QStringLiteral("运行")
+                                                                                        : QStringLiteral("停止");
                             }
-                            item->detail = fault ? QStringLiteral("故障") : running ? QStringLiteral("运行")
-                                                                                    : QStringLiteral("停止");
+                            else
+                            {
+                                item->detail = QStringLiteral("泵 I/O 映射未确认");
+                            }
+                            if (item->symbol && item->symbol->isValid() && (raw[362] & (1 << pumpIndex)) != 0)
+                                item->symbol->load((raw[352 + pumpIndex] & 0x01u) && !(raw[352 + pumpIndex] & 0x02u)
+                                                       ? QStringLiteral(":/hmi/pump-open.svg")
+                                                       : QStringLiteral(":/hmi/pump-close.svg"));
                         }
                         else
                         {
                             item->detail = QStringLiteral("泵 I/O 映射未确认");
                         }
-                        if (item->symbol && item->symbol->isValid() && raw[362] != 0)
-                            item->symbol->load((raw[352 + pumpIndex] & 0x01u) && !(raw[352 + pumpIndex] & 0x02u)
-                                                   ? QStringLiteral(":/hmi/pump-open.svg")
-                                                   : QStringLiteral(":/hmi/pump-close.svg"));
                     }
                     else if (device.kind == OverviewKind::BallValve)
                     {
@@ -535,10 +543,17 @@ namespace WaterTest
                         const float command = overviewReal(raw + offset);
                         if (raw[offset + 9] && std::isfinite(position))
                         {
-                            item->reading = QString::number(position, 'f', 1) + "%";
+                            item->reading = QStringLiteral("实际 %1%").arg(position, 0, 'f', 1);
                             item->color = QColor("#16794e");
                         }
-                        item->detail = raw[offset + 8] && std::isfinite(command) ? QString("设定 %1% ").arg(command, 0, 'f', 1) : QStringLiteral("设定无效");
+                        else
+                        {
+                            item->reading = QStringLiteral("反馈无效");
+                            item->color = QColor("#ba3d36");
+                        }
+                        item->detail = raw[offset + 8] && std::isfinite(command)
+                                           ? QStringLiteral("设定 %1%").arg(command, 0, 'f', 1)
+                                           : QStringLiteral("设定无效");
                     }
                     else
                     {
@@ -566,9 +581,11 @@ namespace WaterTest
         {
             for (auto *button : {open, close, stop, reset, apply})
                 button->setEnabled(false);
-            setpoint->setEnabled(false);
             if (!selected)
+            {
+                setpoint->setEnabled(false);
                 return;
+            }
             const auto &device = selected->device;
             selection->setText(selected->displayName());
             feedback->setText(selected->reading + "\n" + selected->detail);
@@ -577,13 +594,16 @@ namespace WaterTest
             const bool pump = device.kind == OverviewKind::Pump;
             const bool snapshotFresh = data.size() == OverviewBufferSize && received.isValid() &&
                                        received.elapsed() < 2000;
-            const bool pumpMappingValid = !pump || (snapshotFresh && raw[362] != 0);
+            const bool pumpMappingValid = !pump || (snapshotFresh &&
+                                                    (raw[362] & (1 << (device.number - 1))) != 0);
             const bool permitGranted = snapshotFresh && group >= 0 &&
                                        (static_cast<unsigned char>(data[2]) & (1 << group));
             const bool requestIdle = snapshotFresh && raw[405] == 0 &&
                                      overviewUInt(raw + 392, 4) == overviewUInt(raw + 400, 4);
             const bool available = group >= 0 && pumpMappingValid && snapshotFresh &&
                                    ready && permitGranted && requestIdle;
+            setpoint->setEnabled((available && (device.kind == OverviewKind::Regulator || pump)) ||
+                                 setpoint->hasFocus());
             if (!snapshotFresh)
                 permission->setText(QStringLiteral("PLC 快照无效或已超时，控制已禁用"));
             else if (!pumpMappingValid)
@@ -622,12 +642,10 @@ namespace WaterTest
                 open->setEnabled(true);
                 close->setEnabled(true);
                 apply->setEnabled(true);
-                setpoint->setEnabled(true);
             }
             else
             {
                 apply->setEnabled(true);
-                setpoint->setEnabled(true);
             }
         }
 

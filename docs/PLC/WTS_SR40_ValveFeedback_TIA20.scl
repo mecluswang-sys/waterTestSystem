@@ -1,4 +1,6 @@
 TYPE "UDT_WTS_SR40_ValveFeedback"
+// OB1 copies SMART_DI_5 (%IB73, SR40 IB16) to DigitalStatus[3] for S13..S15.
+// OB1 copies SMART_DI_6 (%IB74, SR40 IB17) to DigitalStatus[4]; this FB does not decode it.
 VERSION : 0.1
    STRUCT
       SR40Ready       : BOOL;
@@ -45,7 +47,12 @@ BEGIN
    #SR40Ready := #DeviceHealthy;
 
    FOR #Index := 1 TO 15 DO
-      #ByteIndex := (#Index - 1) / 4;
+      CASE #Index OF
+         1..4:  #ByteIndex := 0;
+         5..8:  #ByteIndex := 1;
+         9..12: #ByteIndex := 2;
+         ELSE   #ByteIndex := 3;
+      END_CASE;
       #BitOffset := ((#Index - 1) MOD 4) * 2;
       #StatusByte := SHR(IN := #DigitalStatus[#ByteIndex], N := #BitOffset);
       #OpenBit := (#StatusByte AND BYTE#16#01) <> BYTE#16#00;

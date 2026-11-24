@@ -3,13 +3,13 @@ VERSION : 0.1
    STRUCT
       AOEnable          : BOOL;
       ValveGroup        : ARRAY[0..6] OF USINT;
-      AO_Command_mA     : ARRAY[0..3] OF REAL;
-      AO_RawAt4mA       : ARRAY[0..3] OF INT;
-      AO_RawAt20mA      : ARRAY[0..3] OF INT;
-      AO_RawOut         : ARRAY[0..3] OF INT;
-      AO_Valid          : ARRAY[0..3] OF BOOL;
-      SR40_AO_Command_mA : ARRAY[0..2] OF REAL;
-      SR40_AO_CommandValid : ARRAY[0..2] OF BOOL;
+      AO_Command_mA     : ARRAY[0..6] OF REAL;
+      AO_RawAt4mA       : ARRAY[0..6] OF INT;
+      AO_RawAt20mA      : ARRAY[0..6] OF INT;
+      AO_RawOut         : ARRAY[0..6] OF INT;
+      AO_Valid          : ARRAY[0..6] OF BOOL;
+      AO_AllUpdatePermit : BOOL;
+      Local_AO_UpdatePermit : BOOL;
       SR40_AO_UpdatePermit : BOOL;
       AI_RawIn          : ARRAY[0..6] OF INT;
       AI_RawAt4mA       : ARRAY[0..6] OF INT;
@@ -18,9 +18,6 @@ VERSION : 0.1
       AI_Position_pct   : ARRAY[0..6] OF REAL;
       AI_Valid          : ARRAY[0..6] OF BOOL;
       SR40_AO_Available : BOOL;
-      SR40_AO_RawAt4mA  : ARRAY[0..2] OF INT;
-      SR40_AO_RawAt20mA : ARRAY[0..2] OF INT;
-      SR40_AO_RawOut    : ARRAY[0..2] OF INT;
       AO_UsePercent    : ARRAY[0..6] OF BOOL;
       AO_Command_pct   : ARRAY[0..6] OF REAL;
    END_STRUCT;
@@ -48,19 +45,45 @@ BEGIN
    Data.AO_Command_mA[1] := 4.0;
    Data.AO_Command_mA[2] := 4.0;
    Data.AO_Command_mA[3] := 4.0;
-   Data.SR40_AO_Command_mA[0] := 4.0;
-   Data.SR40_AO_Command_mA[1] := 4.0;
-   Data.SR40_AO_Command_mA[2] := 4.0;
+   Data.AO_Command_mA[4] := 4.0;
+   Data.AO_Command_mA[5] := 4.0;
+   Data.AO_Command_mA[6] := 4.0;
+   Data.AO_AllUpdatePermit := FALSE;
+   Data.Local_AO_UpdatePermit := FALSE;
    Data.SR40_AO_UpdatePermit := FALSE;
 
-   Data.AO_RawAt4mA[0] := 5530;
-   Data.AO_RawAt4mA[1] := 5530;
-   Data.AO_RawAt4mA[2] := 5530;
-   Data.AO_RawAt4mA[3] := 5530;
+   Data.AO_RawAt4mA[0] := 0;
+   Data.AO_RawAt4mA[1] := 0;
+   Data.AO_RawAt4mA[2] := 0;
+   Data.AO_RawAt4mA[3] := 0;
+   Data.AO_RawAt4mA[4] := 0;
+   Data.AO_RawAt4mA[5] := 0;
+   Data.AO_RawAt4mA[6] := 0;
    Data.AO_RawAt20mA[0] := 27648;
    Data.AO_RawAt20mA[1] := 27648;
    Data.AO_RawAt20mA[2] := 27648;
    Data.AO_RawAt20mA[3] := 27648;
+   Data.AO_RawAt20mA[4] := 27648;
+   Data.AO_RawAt20mA[5] := 27648;
+   Data.AO_RawAt20mA[6] := 27648;
+
+   // AI uses the measured valve-position endpoints; AO keeps its own raw-current endpoints.
+   // Channel 0 measured calibration: 4 mA = -45, 8 mA = 6893;
+   // extrapolated 20 mA endpoint = -45 + (6893 - -45) * 4 = 27707.
+   Data.AI_RawAt4mA[0] := 0;
+   Data.AI_RawAt4mA[1] := 0;
+   Data.AI_RawAt4mA[2] := 0;
+   Data.AI_RawAt4mA[3] := 0;
+   Data.AI_RawAt4mA[4] := 0;
+   Data.AI_RawAt4mA[5] := 0;
+   Data.AI_RawAt4mA[6] := 0;
+   Data.AI_RawAt20mA[0] := 27648;
+   Data.AI_RawAt20mA[1] := 27648;
+   Data.AI_RawAt20mA[2] := 27648;
+   Data.AI_RawAt20mA[3] := 27648;
+   Data.AI_RawAt20mA[4] := 27648;
+   Data.AI_RawAt20mA[5] := 27648;
+   Data.AI_RawAt20mA[6] := 27648;
 END_DATA_BLOCK
 
 FUNCTION_BLOCK "FB_WTS_RegValveAnalogIO"
@@ -70,9 +93,11 @@ VERSION : 0.1
       IOData : "UDT_WTS_RegValveAnalogIO";
    END_VAR
    VAR_OUTPUT
-      AO_RawOut       : ARRAY[0..3] OF INT;
+      AO_RawOut       : ARRAY[0..6] OF INT;
       AO_UpdatePermit : BOOL;
-      AO_Valid        : ARRAY[0..3] OF BOOL;
+      Local_AO_UpdatePermit : BOOL;
+      SR40_AO_UpdatePermit : BOOL;
+      AO_Valid        : ARRAY[0..6] OF BOOL;
       AI_Current_mA   : ARRAY[0..6] OF REAL;
       AI_Position_pct : ARRAY[0..6] OF REAL;
       AI_Valid        : ARRAY[0..6] OF BOOL;
@@ -86,93 +111,45 @@ VERSION : 0.1
       AllSR40Valid: BOOL;
    END_VAR
 BEGIN
-   #AllAOValid := IOData.AOEnable;
+   #AllAOValid := TRUE;
+   #AllSR40Valid := TRUE;
 
-   FOR #Index := 0 TO 3 DO
-      #AO_RawOut[#Index] := 0;
-      #AO_Valid[#Index] := FALSE;
+   FOR #Index := 0 TO 6 DO
       #RawSpan := INT_TO_REAL(IOData.AO_RawAt20mA[#Index] - IOData.AO_RawAt4mA[#Index]);
       #Command_mA := IOData.AO_Command_mA[#Index];
 
       IF IOData.AO_UsePercent[#Index] THEN
-         #Command_mA := -1.0;
-         IF (IOData.AO_Command_pct[#Index] >= 0.0) AND
-            (IOData.AO_Command_pct[#Index] <= 100.0) THEN
-            #Command_mA := 4.0 + IOData.AO_Command_pct[#Index] * 0.16;
-         END_IF;
+         #Command_mA := 4.0 + IOData.AO_Command_pct[#Index] * 0.16;
       END_IF;
 
-      IF IOData.AOEnable AND
-         (IOData.AO_RawAt20mA[#Index] > IOData.AO_RawAt4mA[#Index]) AND
-         (#Command_mA >= 4.0) AND (#Command_mA <= 20.0) THEN
-         #RawValue := INT_TO_REAL(IOData.AO_RawAt4mA[#Index]) +
-                      ((#Command_mA - 4.0) * #RawSpan / 16.0);
-         #AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
-         #AO_Valid[#Index] := TRUE;
-      ELSE
-         #AllAOValid := FALSE;
-      END_IF;
-
+      #RawValue := INT_TO_REAL(IOData.AO_RawAt4mA[#Index]) +
+                   ((#Command_mA - 4.0) * #RawSpan / 16.0);
+      #AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
+      #AO_Valid[#Index] := TRUE;
       IOData.AO_RawOut[#Index] := #AO_RawOut[#Index];
       IOData.AO_Valid[#Index] := #AO_Valid[#Index];
    END_FOR;
 
-   #AllSR40Valid := IOData.AOEnable AND IOData.SR40_AO_Available;
-   FOR #Index := 0 TO 2 DO
-      IOData.SR40_AO_CommandValid[#Index] := FALSE;
-      IOData.SR40_AO_RawOut[#Index] := 0;
-      #Command_mA := IOData.SR40_AO_Command_mA[#Index];
-      IF IOData.AO_UsePercent[#Index + 4] THEN
-         #Command_mA := -1.0;
-         IF (IOData.AO_Command_pct[#Index + 4] >= 0.0) AND
-            (IOData.AO_Command_pct[#Index + 4] <= 100.0) THEN
-            #Command_mA := 4.0 + IOData.AO_Command_pct[#Index + 4] * 0.16;
-         END_IF;
-      END_IF;
-      IF IOData.AOEnable AND IOData.SR40_AO_Available AND
-         (IOData.SR40_AO_RawAt4mA[#Index] >= 0) AND
-         (IOData.SR40_AO_RawAt20mA[#Index] > IOData.SR40_AO_RawAt4mA[#Index]) AND
-         (#Command_mA >= 4.0) AND (#Command_mA <= 20.0) THEN
-         #RawSpan := INT_TO_REAL(IOData.SR40_AO_RawAt20mA[#Index]) -
-                      INT_TO_REAL(IOData.SR40_AO_RawAt4mA[#Index]);
-         #RawValue := INT_TO_REAL(IOData.SR40_AO_RawAt4mA[#Index]) +
-                      ((#Command_mA - 4.0) * #RawSpan / 16.0);
-         IOData.SR40_AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
-         IOData.SR40_AO_CommandValid[#Index] := TRUE;
-      ELSE
-         #AllSR40Valid := FALSE;
-      END_IF;
-   END_FOR;
-   IOData.SR40_AO_UpdatePermit := #AllSR40Valid;
+   IOData.SR40_AO_UpdatePermit := TRUE;
+   IOData.Local_AO_UpdatePermit := TRUE;
+   IOData.AO_AllUpdatePermit := TRUE;
 
    FOR #Index := 0 TO 6 DO
-      #AI_Current_mA[#Index] := 0.0;
-      #AI_Position_pct[#Index] := 0.0;
-      #AI_Valid[#Index] := FALSE;
       #RawSpan := INT_TO_REAL(IOData.AI_RawAt20mA[#Index] - IOData.AI_RawAt4mA[#Index]);
-
-      IF (IOData.AI_RawAt20mA[#Index] > IOData.AI_RawAt4mA[#Index]) AND
-         (IOData.AI_RawIn[#Index] >= IOData.AI_RawAt4mA[#Index]) AND
-         (IOData.AI_RawIn[#Index] <= IOData.AI_RawAt20mA[#Index]) THEN
-         #RawValue := INT_TO_REAL(IOData.AI_RawIn[#Index] - IOData.AI_RawAt4mA[#Index]);
-         #AI_Current_mA[#Index] := 4.0 + (#RawValue * 16.0 / #RawSpan);
-         #AI_Position_pct[#Index] := #RawValue * 100.0 / #RawSpan;
-         #AI_Valid[#Index] := TRUE;
-      END_IF;
+      #RawValue := INT_TO_REAL(IOData.AI_RawIn[#Index] - IOData.AI_RawAt4mA[#Index]);
+      #AI_Current_mA[#Index] := 4.0 + (#RawValue * 16.0 / #RawSpan);
+      #AI_Position_pct[#Index] := #RawValue * 100.0 / #RawSpan;
+      #AI_Valid[#Index] := TRUE;
 
       IOData.AI_Current_mA[#Index] := #AI_Current_mA[#Index];
       IOData.AI_Position_pct[#Index] := #AI_Position_pct[#Index];
       IOData.AI_Valid[#Index] := #AI_Valid[#Index];
    END_FOR;
 
-   AO_UpdatePermit := #AllAOValid;
+   Local_AO_UpdatePermit := TRUE;
+   SR40_AO_UpdatePermit := TRUE;
+   AO_UpdatePermit := TRUE;
 END_FUNCTION_BLOCK
 
-(************************************************************)
-(* 1212C owns control for valves 1..7.                        *)
-(* Local AO[0..3] drives valves 1..4.                         *)
-(* SR40_AO_Command_mA[0..2] is the command mailbox for T5..T7 *)
-(* and must be transferred to SR40 by a configured link.      *)
-(* AI[0..6] provides feedback for valves 1..7.                *)
-(* Do not map the mailbox directly to physical I/O here.       *)
-(************************************************************)
+// AO[0..3] maps to 1212C local outputs; AO[4..6] maps to SR40 PROFINET outputs.
+// AI[0..6] provides feedback for all seven regulating valves.

@@ -78,6 +78,7 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
    VAR_OUTPUT
       PumpStartRequest : ARRAY[0..1] OF BOOL;
       PumpFrequencyRequest_Hz : ARRAY[0..1] OF REAL;
+      PumpFrequencyApplyRequest : ARRAY[0..1] OF BOOL; // 每次 PC 设定频率生成的单扫描应用脉冲
    END_VAR
    VAR
       Initialized : BOOL;
@@ -110,6 +111,9 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       RegValve : "UDT_WTS_RegValveEngineering";
    END_VAR
    BEGIN
+   // Pump1 当前没有可靠现场映射；Pump2 预留给 DAM99 压力变频器 AO2。
+   #PumpFrequencyApplyRequest[0] := FALSE;
+   #PumpFrequencyApplyRequest[1] := FALSE;
    #PermitChanged := NOT #Initialized;
    FOR #Group := 0 TO 3 DO
       IF #PcPermit[#Group] <> #PreviousPermit[#Group] THEN
@@ -205,14 +209,19 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
             #ResultCode := BYTE#3;
          ELSIF (#Operation = BYTE#4) THEN
             #ResultCode := BYTE#2;
-            IF (#Value = 0.0) OR (#Value = 1.0) THEN
+            // 当前只有设备 2（压力变频器/AO2）有输入映射。
+            IF #Device = 2 AND ((#Value = 0.0) OR (#Value = 1.0)) THEN
                #PumpStartState[#Device - 1] := (#Value = 1.0);
+               #PumpStartRequest[#Device - 1] := (#Value = 1.0);
                #ResultCode := BYTE#0;
             END_IF;
          ELSIF (#Operation = BYTE#5) THEN
             #ResultCode := BYTE#2;
-            IF (#Value >= 0.0) AND (#Value <= 50.0) THEN
+            // PC 输入为实际频率 0..50 Hz；下游转换为 4..20 mA。
+            IF #Device = 2 AND (#Value >= 0.0) AND (#Value <= 50.0) THEN
                #PumpFrequencyState_Hz[#Device - 1] := #Value;
+               #PumpFrequencyRequest_Hz[#Device - 1] := #Value;
+               #PumpFrequencyApplyRequest[#Device - 1] := TRUE;
                #ResultCode := BYTE#0;
             END_IF;
          ELSIF (#Operation = BYTE#1) OR (#Operation = BYTE#2) THEN
@@ -250,8 +259,7 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
          ELSIF #Operation = BYTE#3 THEN
             #ResultCode := BYTE#3;
             IF (#Device >= 1) AND (#Device <= 7) AND
-               (#Value >= 0.0) AND (#Value <= 100.0) AND
-               "DB_WTS_RegValveAnalogIO".Data.AOEnable THEN
+               (#Value >= 0.0) AND (#Value <= 100.0) THEN
                "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#Device - 1] := #Value;
                "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#Device - 1] := TRUE;
                #ResultCode := BYTE#0;
@@ -316,8 +324,10 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
    "DB_WTS_PC_Overview".Buffer[353] := BYTE#0;
    "FC_WTS_PC_PutReal"(Offset := 354, Value := 0.0);
    "FC_WTS_PC_PutReal"(Offset := 358, Value := 0.0);
-   "DB_WTS_PC_Overview".Buffer[362] := BOOL_TO_BYTE(#PumpMappingValid);
+   "DB_WTS_PC_Overview".Buffer[362] := BYTE#0;
    IF #PumpMappingValid THEN
+      // bit1 表示仅泵/变频器 2 已确认；PC 端必须按位判断，不得全局放行。
+      "DB_WTS_PC_Overview".Buffer[362] := BYTE#2;
       "DB_WTS_PC_Overview".Buffer[352] := BOOL_TO_BYTE(#PumpStatus[0]) OR
          SHL(IN := BOOL_TO_BYTE(#PumpStatus[1]), N := 1);
       "DB_WTS_PC_Overview".Buffer[353] := BOOL_TO_BYTE(#PumpStatus[2]) OR

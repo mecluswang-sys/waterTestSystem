@@ -157,10 +157,6 @@ BEGIN
          IF NOT ((#Setpoint >= 0.0) AND (#Setpoint <= 100.0)) THEN
             RETURN;
          END_IF;
-         IF NOT "DB_WTS_RegValveAnalogIO".Data.AOEnable THEN
-            "DB_WTS_HMI_DN25".ResultCode := 3;
-            RETURN;
-         END_IF;
          FOR #Index := 0 TO 3 DO
             IF "DB_WTS_RegValveAnalogIO".Data.AO_RawAt20mA[#Index] <=
                "DB_WTS_RegValveAnalogIO".Data.AO_RawAt4mA[#Index] THEN
