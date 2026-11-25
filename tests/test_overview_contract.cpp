@@ -17,9 +17,9 @@ int main()
         }
     };
     const std::array<std::string, 3> expected = {
-        "S6 P4 S7 P5 T2 TEMP21 FLOW25 P6 P7 DN25 P8 T3 S8 ",
-        "S9 P9 S10 P10 T4 TEMP22 FLOW26 P11 P12 DN50 P13 T5 S11 ",
-        "S12 P14 S13 P15 T6 TEMP23 FLOW27 P16 P17 S14 DN100 P18 T7 S15 "};
+        "S6 P4 S7 A1 P5 T2 TEMP21 FLOW25 P6 P7 DN25 P8 T3 S8 ",
+        "S9 P9 S10 A2 P10 T4 TEMP22 FLOW26 P11 P12 DN50 P13 T5 S11 ",
+        "S12 P14 S13 P15 T6 TEMP23 FLOW27 P16 P17 S14 A3 DN100 P18 T7 S15 "};
     for (int branch = 0; branch < 3; ++branch)
     {
         std::string actual;

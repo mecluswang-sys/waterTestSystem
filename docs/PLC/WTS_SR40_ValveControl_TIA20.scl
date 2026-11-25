@@ -10,6 +10,7 @@ VERSION : 0.1
       Done            : ARRAY[1..15] OF BOOL;
       FaultCode       : ARRAY[1..15] OF USINT;
       DigitalCommand  : ARRAY[0..4] OF BYTE;
+      AirCommand      : ARRAY[1..3] OF BOOL;
    END_STRUCT;
 END_TYPE
 
@@ -147,6 +148,13 @@ BEGIN
    // DigitalCommand[0..4] 对应 SMART_DO_0..SMART_DO_4。
    FOR #Index := 0 TO 4 DO
       #IOData.DigitalCommand[#Index] := BYTE#16#00;
+   END_FOR;
+
+   FOR #Index := 1 TO 3 DO
+      IF #IOData.AirCommand[#Index] THEN
+         #IOData.DigitalCommand[4] := #IOData.DigitalCommand[4] OR
+            SHL(IN := BYTE#16#01, N := #Index + 1);
+      END_IF;
    END_FOR;
 
    FOR #Index := 1 TO 15 DO

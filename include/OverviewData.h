@@ -17,6 +17,7 @@ namespace WaterTest
         Temperature,
         Flow,
         BallValve,
+        AirValve,
         Regulator,
         Pump,
         Tank,
@@ -127,6 +128,12 @@ namespace WaterTest
         }
         if (kind == OverviewKind::Pump)
             return number >= 1 && number <= 2 ? 0 : -1;
+        if (kind == OverviewKind::AirValve)
+        {
+            if (number < 1 || number > 3)
+                return -1;
+            return number;
+        }
         return -1;
     }
 
@@ -153,6 +160,8 @@ namespace WaterTest
         add(OverviewKind::BallValve, "S", firstBall);
         add(OverviewKind::Pressure, "P", firstPressure);
         add(OverviewKind::BallValve, "S", firstBall + 1);
+        if (branch < 2)
+            add(OverviewKind::AirValve, "A", branch + 1);
         add(OverviewKind::Pressure, "P", firstPressure + 1);
         add(OverviewKind::Regulator, "T", firstRegulator);
         add(OverviewKind::Temperature, "TEMP", 21 + branch);
@@ -160,7 +169,10 @@ namespace WaterTest
         add(OverviewKind::Pressure, "P", firstPressure + 2);
         add(OverviewKind::Pressure, "P", firstPressure + 3);
         if (branch == 2)
+        {
             add(OverviewKind::BallValve, "S", 14);
+            add(OverviewKind::AirValve, "A", 3);
+        }
         add(OverviewKind::Bench, "DN", std::array<int, 3>{25, 50, 100}[branch]);
         add(OverviewKind::Pressure, "P", firstPressure + 4);
         add(OverviewKind::Regulator, "T", firstRegulator + 1);
@@ -206,6 +218,8 @@ namespace WaterTest
             return device >= 1 && device <= 2 && (value == 0.0 || value == 1.0);
         if (operation == 5)
             return device >= 1 && device <= 2 && value >= 0.0 && value <= 50.0;
+        if (operation == 6)
+            return device >= 1 && device <= 3 && (value == 0.0 || value == 1.0);
         return false;
     }
 

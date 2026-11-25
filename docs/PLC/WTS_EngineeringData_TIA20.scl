@@ -308,12 +308,11 @@ BEGIN
    IF (#ValveIndex < 0) OR (#ValveIndex > 6) THEN
       RETURN;
    END_IF;
+   #CommandPct := (#InputData.AO_Command_mA[#ValveIndex] - 4.0) * 6.25;
    IF #ValveIndex < 4 THEN
-      #CommandPct := (#InputData.AO_Command_mA[#ValveIndex] - 4.0) * 6.25;
       #Permit := #InputData.AO_Valid[0] AND #InputData.AO_Valid[1] AND
          #InputData.AO_Valid[2] AND #InputData.AO_Valid[3];
    ELSE
-      #CommandPct := (#InputData.SR40_AO_Command_mA[#ValveIndex - 4] - 4.0) * 6.25;
       #Permit := #InputData.SR40_AO_UpdatePermit;
    END_IF;
    IF #InputData.AO_UsePercent[#ValveIndex] THEN

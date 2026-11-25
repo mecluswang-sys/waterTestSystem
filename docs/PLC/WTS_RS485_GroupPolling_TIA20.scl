@@ -67,6 +67,12 @@ VERSION : 0.1
       MasterDone  : BOOL;                     // 接现有 MB_MASTER 实例 DONE
       MasterError : BOOL;                     // 接现有 MB_MASTER 实例 ERROR
       MasterStatus: WORD;                     // 接现有 MB_MASTER 实例 STATUS
+      AOWriteRequest : BOOL;                  // 一扫描写请求；只接受一个待处理事务
+      AOWritePermit  : BOOL;                  // 未完成现场协议核验前必须为 FALSE
+      AOWriteAddress : USINT;                 // 目标 Modbus 从站
+      AOWriteStart   : UINT;                  // 目标保持寄存器起始地址
+      AOWriteLength  : UINT;                  // 允许写入 1、2 或 4 WORD
+      AOWriteData    : ARRAY[0..3] OF WORD;   // 写寄存器缓存，按 DATA_LEN 原样提交
    END_VAR
    VAR_OUTPUT
       Req         : BOOL;                     // 单扫描启动脉冲，接 MB_MASTER.REQ
@@ -77,20 +83,74 @@ VERSION : 0.1
       CurrentJob  : USINT;                    // 当前任务号，1..24
       DoneCount   : UDINT;                    // 成功完成的事务数
       ErrorCount  : UDINT;                    // 失败事务数
+      AOWriteAccepted : BOOL;                 // 写请求已进入队列，单扫描脉冲
+      AOWriteBlocked  : BOOL;                 // 许可关闭或参数错误，未发总线请求
+      AOWriteBusy     : BOOL;                 // 写请求排队或执行中
+      AOWriteDone     : BOOL;                 // 写成功，单扫描脉冲
+      AOWriteError    : BOOL;                 // 写失败，单扫描脉冲
+      AOWriteStatus   : WORD;                 // 最近一次 AO 写事务 STATUS
    END_VAR
    VAR
       State       : USINT;                    // 0=等待启动，1=等待完成，2=切换任务
       Job         : USINT := 1;                // 新实例从 Job 1（大表压力站 1）开始；已有实例 DB 需确认初值
       CopyIndex   : INT;                      // 将静态接收区复制到对应设备缓存的索引
+      AOWriteEdge  : R_TRIG;
+      AOWriteQueued : BOOL := FALSE;
+      AOWriteActive : BOOL := FALSE;
+      AOWriteCompleted : BOOL := FALSE;
+      QueuedAOAddress : USINT;
+      QueuedAOStart : UINT;
+      QueuedAOLength : UINT;
+      QueuedAOData : ARRAY[0..3] OF WORD;
    END_VAR
 BEGIN
    // Req 每扫描默认清零；状态 0 在主站空闲时立即发起下一笔，不再等待 10 Hz 时钟沿。
    #Req := FALSE;
+   #AOWriteAccepted := FALSE;
+   #AOWriteBlocked := FALSE;
+   #AOWriteDone := FALSE;
+   #AOWriteError := FALSE;
+   #AOWriteEdge(CLK := #AOWriteRequest);
+   IF #AOWriteEdge.Q THEN
+      IF NOT #AOWritePermit OR #AOWriteQueued OR #AOWriteActive OR
+         (#AOWriteAddress = 0) OR (#AOWriteAddress > 247) OR
+         NOT ((#AOWriteLength = 1) OR (#AOWriteLength = 2) OR (#AOWriteLength = 4)) THEN
+         #AOWriteBlocked := TRUE;
+      ELSE
+         #QueuedAOAddress := #AOWriteAddress;
+         #QueuedAOStart := #AOWriteStart;
+         #QueuedAOLength := #AOWriteLength;
+         FOR #CopyIndex := 0 TO 3 DO
+            #QueuedAOData[#CopyIndex] := #AOWriteData[#CopyIndex];
+         END_FOR;
+         #AOWriteQueued := TRUE;
+         #AOWriteAccepted := TRUE;
+      END_IF;
+   END_IF;
    #CurrentJob := #Job;
 
    CASE #State OF
       0:
          IF NOT #MasterBusy THEN
+            IF #AOWriteQueued THEN
+               IF NOT #AOWritePermit THEN
+                  #AOWriteQueued := FALSE;
+                  #AOWriteBlocked := TRUE;
+               ELSE
+                  #Mode := 1; // MB_MASTER 写保持寄存器；DATA_LEN 决定写入 WORD 数
+                  #MbAddr := #QueuedAOAddress;
+                  // 调用方提供 Modbus PDU 原始偏移；MB_MASTER 使用 40001 起始的保持寄存器表示法。
+                  #DataAddr := UINT#40001 + #QueuedAOStart;
+                  #DataLen := #QueuedAOLength;
+                  FOR #CopyIndex := 0 TO 3 DO
+                     "DB_WTS_RS485_Scratch".RxWords[#CopyIndex] := #QueuedAOData[#CopyIndex];
+                  END_FOR;
+                  #AOWriteQueued := FALSE;
+                  #AOWriteActive := TRUE;
+                  #Req := TRUE;
+                  #State := 1;
+               END_IF;
+            ELSE
             // 默认按大表读取 17 WORD；小表、温度计和流量计在任务映射中覆盖。
             #Mode := 0;
             #DataAddr := 40001;
@@ -166,11 +226,23 @@ BEGIN
 
             #Req := TRUE;
             #State := 1;
+            END_IF;
          END_IF;
 
       1:
          // FB 在 OB1 中必须先于 MB_MASTER 调用；本扫描读取的是主站上次调用的完成状态。
          IF #MasterDone OR #MasterError THEN
+            IF #AOWriteActive THEN
+               #AOWriteStatus := #MasterStatus;
+               IF #MasterDone AND NOT #MasterError THEN
+                  #AOWriteDone := TRUE;
+               ELSE
+                  #AOWriteError := TRUE;
+               END_IF;
+               #AOWriteActive := FALSE;
+               #AOWriteCompleted := TRUE;
+               #State := 2;
+            ELSE
             // 无论成功失败都记录主站状态和本次请求长度，便于诊断。
             CASE #Job OF
                1:
@@ -276,56 +348,29 @@ BEGIN
             END_IF;
 
             #State := 2;
+            END_IF;
          END_IF;
 
       2:
          // 每笔事务结束后推进任务；24 个任务完成后从大表压力 Job 1 重新循环。
-         IF #Job >= 24 THEN
-            #Job := 1;
+         IF #AOWriteCompleted THEN
+            #AOWriteCompleted := FALSE;
          ELSE
-            #Job := #Job + 1;
+            IF #Job >= 24 THEN
+               #Job := 1;
+            ELSE
+               #Job := #Job + 1;
+            END_IF;
          END_IF;
          #State := 0;
 
       ELSE
          #State := 0;
    END_CASE;
+         #AOWriteBusy := #AOWriteQueued OR #AOWriteActive;
 END_FUNCTION_BLOCK
 
-(************************************************************)
-(* 中文接入说明：把调用段加入现有 Main / OB1，不要重复创建 OB1。*)
-(* 每扫描先调用调度 FB，再调用 MB_MASTER；无需额外时钟触发。      *)
-(* FB 的 DONE/ERROR 由 MB_MASTER 输出反馈；接收区必须使用静态 DB。*)
-(* 以下信号在 Main / OB1 的 VAR_TEMP 中声明：                *)
-(*   MB_Req          : BOOL;                                  *)
-(*   MB_Addr         : USINT;                                 *)
-(*   MB_Mode         : USINT;                                 *)
-(*   MB_DataAddr     : UINT;                                  *)
-(*   MB_DataLen      : UINT;                                  *)
-(*   RS485_CurrentJob: USINT;                                 *)
-(*   RS485_DoneCount : UDINT;                                 *)
-(*   RS485_ErrorCount: UDINT;                                 *)
-(************************************************************)
-(*
-"FB_WTS_RS485_GroupPolling_DB"(
-   MasterBusy   := "MB_MASTER_DB".BUSY,
-   MasterDone   := "MB_MASTER_DB".DONE,
-   MasterError  := "MB_MASTER_DB".ERROR,
-   MasterStatus := "MB_MASTER_DB".STATUS,
-   Req          => #MB_Req,
-   MbAddr       => #MB_Addr,
-   Mode         => #MB_Mode,
-   DataAddr     => #MB_DataAddr,
-   DataLen      => #MB_DataLen,
-   CurrentJob   => #RS485_CurrentJob,
-   DoneCount    => #RS485_DoneCount,
-   ErrorCount   => #RS485_ErrorCount);
-
-"MB_MASTER_DB"(
-   REQ       := #MB_Req,
-   MB_ADDR   := #MB_Addr,
-   MODE      := #MB_Mode,
-   DATA_ADDR := #MB_DataAddr,
-   DATA_LEN  := #MB_DataLen,
-   DATA_PTR  := "DB_WTS_RS485_Scratch".RxWords);
-*)
+// 中文接入说明：调用段加入现有 Main / OB1，不要重复创建 OB1。
+// 每扫描先调用 FB，再调用 MB_MASTER；无需额外时钟触发。
+// Temp 区需要 MB_Req、MB_Addr、MB_Mode、MB_DataAddr、MB_DataLen、
+// RS485_CurrentJob、RS485_DoneCount 和 RS485_ErrorCount。

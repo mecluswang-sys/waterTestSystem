@@ -83,6 +83,8 @@ namespace WaterTest
                 return QStringLiteral("流量计%1").arg(device.number);
             case OverviewKind::Bench:
                 return QStringLiteral("夹装台 %1").arg(QString::fromStdString(device.label));
+            case OverviewKind::AirValve:
+                return QStringLiteral("气路电磁阀%1").arg(device.number);
             default:
                 break;
             }
@@ -95,6 +97,7 @@ namespace WaterTest
             switch (device.kind)
             {
             case OverviewKind::BallValve:
+            case OverviewKind::AirValve:
                 asset = ":/hmi/valve-close.svg";
                 break;
             case OverviewKind::Regulator:
@@ -213,6 +216,8 @@ namespace WaterTest
         QLabel *permission;
         QLabel *result;
         QLabel *updated;
+        QLabel *plcStatus;
+        QString lastDiagnostic;
         QDoubleSpinBox *setpoint;
         QPushButton *open;
         QPushButton *close;
@@ -318,7 +323,7 @@ namespace WaterTest
             pipe->setPen(pen);
         }
 
-        OverviewFlowState branchState(const unsigned char *raw, int flowMeter, const int *valves, int valveCount) const
+        OverviewFlowState branchState(const unsigned char *raw, int flowMeter, const int *valves, int valveCount, bool pumpRunning) const
         {
             std::array<uint8_t, 4> states{};
             std::array<uint8_t, 4> faults{};
@@ -332,8 +337,18 @@ namespace WaterTest
             }
             const int sensorIndex = 21 + flowMeter - 25;
             const int sensorOffset = 16 + sensorIndex * 8;
-            return overviewBranchFlowState(raw[sensorOffset + 4] != 0,
-                                           raw[sensorOffset + 5], overviewReal(raw + sensorOffset), states.data(), faults.data(), valveCount);
+            const auto measuredState = overviewBranchFlowState(raw[sensorOffset + 4] != 0,
+                                                               raw[sensorOffset + 5], overviewReal(raw + sensorOffset), states.data(), faults.data(), valveCount);
+            if (pumpRunning && raw[sensorOffset + 5] != 7 &&
+                (measuredState == OverviewFlowState::Unknown || measuredState == OverviewFlowState::Stopped))
+            {
+                bool valvesOpen = true;
+                for (int index = 0; index < valveCount; ++index)
+                    valvesOpen = valvesOpen && states[index] == 3 && faults[index] == 0;
+                if (valvesOpen)
+                    return OverviewFlowState::PathReady;
+            }
+            return measuredState;
         }
 
         void updatePipeStates(const unsigned char *raw, bool snapshotValid, int phase)
@@ -356,19 +371,22 @@ namespace WaterTest
             {
                 const int statusByte = 352 + index;
                 const bool running = (raw[statusByte] & 0x01) != 0;
-                const bool fault = (raw[statusByte] & 0x02) != 0;
-                const int firstValve = index == 0 ? 1 : 3;
-                pumpStates[index] = overviewPumpPathState(raw[362] != 0, running, fault,
-                                                          raw[208 + (firstValve - 1) * 2], raw[208 + firstValve * 2]);
-                setPipeState(pumpFlowLines[index], pumpStates[index], phase);
+                const bool mappingValid = (raw[362] & (1u << index)) != 0;
+                const auto displayState = !mappingValid ? OverviewFlowState::Unknown
+                                          : running     ? OverviewFlowState::PathReady
+                                                        : OverviewFlowState::Stopped;
+                pumpStates[index] = displayState;
+                setPipeState(pumpFlowLines[index], displayState, phase);
             }
             const int dn100Valves[] = {12, 13, 14, 15};
             const int dn50Valves[] = {9, 10, 11};
             const int dn25Valves[] = {6, 7, 8};
+            const bool pumpRunning = pumpStates[0] == OverviewFlowState::PathReady ||
+                                     pumpStates[1] == OverviewFlowState::PathReady;
             const OverviewFlowState branchStates[] = {
-                branchState(raw, 27, dn100Valves, 4),
-                branchState(raw, 26, dn50Valves, 3),
-                branchState(raw, 25, dn25Valves, 3)};
+                branchState(raw, 27, dn100Valves, 4, pumpRunning),
+                branchState(raw, 26, dn50Valves, 3, pumpRunning),
+                branchState(raw, 25, dn25Valves, 3, pumpRunning)};
             setPipeState(branchFlowLines[100], branchStates[0], phase);
             setPipeState(branchFlowLines[50], branchStates[1], phase);
             setPipeState(branchFlowLines[25], branchStates[2], phase);
@@ -387,23 +405,6 @@ namespace WaterTest
             label->setDefaultTextColor(QColor("#284c52"));
             label->setData(1, filterGroup);
             label->setPos(horizontal, vertical);
-        }
-
-        void pipeNumber(int number, double horizontal, double vertical, int filterGroup = 1)
-        {
-            const QString text = QString::number(number);
-            auto *badge = scene->addRect(horizontal - 14, vertical - 12, 28, 24,
-                                         QPen(QColor("#286b79"), 1.5), QBrush(QColor("#ffffff")));
-            badge->setData(0, QStringLiteral("pipe-number-%1").arg(number));
-            badge->setData(1, filterGroup);
-            badge->setZValue(3);
-            auto *label = scene->addText(text, QFont("Microsoft YaHei UI", 10, QFont::Bold));
-            label->setDefaultTextColor(QColor("#164e5b"));
-            label->setData(0, QStringLiteral("pipe-number-text-%1").arg(number));
-            label->setData(1, filterGroup);
-            label->setZValue(4);
-            label->setPos(horizontal - label->boundingRect().width() / 2,
-                          vertical - label->boundingRect().height() / 2);
         }
 
         void draw()
@@ -428,8 +429,6 @@ namespace WaterTest
             sharedSourceLines[0] = line(672, 110, 672, 270);
             sharedSourceLines[1] = line(672, 190, 694, 190);
             sharedPumpLine = line(90, 110, 90, 900);
-            pipeNumber(1, 600, 110);
-            pipeNumber(2, 600, 270);
             title(QStringLiteral("←"), 592, 82);
             title(QStringLiteral("←"), 592, 242);
             add({"P3", "P3", OverviewKind::Pressure, 3}, 170, 900);
@@ -438,9 +437,6 @@ namespace WaterTest
             commonFlowLines[0] = line(90, 900, 250, 900);
             commonFlowLines[1] = line(250, 900, 400, 900);
             commonFlowLines[2] = line(400, 900, 570, 900);
-            pipeNumber(4, 110, 900);
-            pipeNumber(5, 260, 900);
-            pipeNumber(6, 410, 900);
             title(QStringLiteral("→"), 574, 912);
             const std::array<int, 3> rowBranches = {2, 1, 0};
             for (int row = 0; row < 3; ++row)
@@ -451,7 +447,6 @@ namespace WaterTest
                 title(QString("DN%1").arg(std::array<int, 3>{25, 50, 100}[branch]), 20, vertical - 105, filterGroup);
                 const auto devices = overviewBranch(branch);
                 branchFlowLines[std::array<int, 3>{25, 50, 100}[branch]] = line(90, vertical, 1290, vertical, filterGroup);
-                pipeNumber(row + 7, 135, vertical - 15, filterGroup);
                 for (std::size_t index = 0; index < devices.size(); ++index)
                     add(devices[index], 180 + index * 78, vertical, filterGroup);
                 auto *junction = scene->addEllipse(82, vertical - 8, 16, 16,
@@ -496,23 +491,20 @@ namespace WaterTest
                             {
                                 const quint8 stateBits = raw[352 + pumpIndex];
                                 const bool running = (stateBits & 0x01u) != 0;
-                                const bool fault = (stateBits & 0x02u) != 0;
                                 const float frequency = overviewReal(raw + 354 + pumpIndex * 4);
                                 if (std::isfinite(frequency) && frequency >= 0.0f && frequency <= 50.0f)
                                 {
                                     item->reading = QString::number(frequency, 'f', 1) + QStringLiteral(" Hz");
-                                    item->color = fault ? QColor("#c43e36") : running ? QColor("#16845b")
-                                                                                      : QColor("#84939a");
+                                    item->color = running ? QColor("#16845b") : QColor("#84939a");
                                 }
-                                item->detail = fault ? QStringLiteral("故障") : running ? QStringLiteral("运行")
-                                                                                        : QStringLiteral("停止");
+                                item->detail = running ? QStringLiteral("运行") : QStringLiteral("停止");
                             }
                             else
                             {
                                 item->detail = QStringLiteral("泵 I/O 映射未确认");
                             }
                             if (item->symbol && item->symbol->isValid() && (raw[362] & (1 << pumpIndex)) != 0)
-                                item->symbol->load((raw[352 + pumpIndex] & 0x01u) && !(raw[352 + pumpIndex] & 0x02u)
+                                item->symbol->load((raw[352 + pumpIndex] & 0x01u)
                                                        ? QStringLiteral(":/hmi/pump-open.svg")
                                                        : QStringLiteral(":/hmi/pump-close.svg"));
                         }
@@ -535,6 +527,14 @@ namespace WaterTest
                         else if (raw[offset])
                             item->color = raw[offset] == 3 ? QColor("#16794e") : QColor("#426471");
                         item->symbol->load(raw[offset] == 3 ? QStringLiteral(":/hmi/valve-open.svg") : QStringLiteral(":/hmi/valve-close.svg"));
+                    }
+                    else if (device.kind == OverviewKind::AirValve)
+                    {
+                        const quint8 state = raw[363 + device.number - 1];
+                        item->reading = state ? QStringLiteral("已打开") : QStringLiteral("已关闭");
+                        item->detail = QStringLiteral("SR40 Q16.%1").arg(device.number + 1);
+                        item->color = state ? QColor("#16794e") : QColor("#426471");
+                        item->symbol->load(state ? QStringLiteral(":/hmi/valve-open.svg") : QStringLiteral(":/hmi/valve-close.svg"));
                     }
                     else if (device.kind == OverviewKind::Regulator)
                     {
@@ -579,10 +579,10 @@ namespace WaterTest
 
         void refreshControls()
         {
-            for (auto *button : {open, close, stop, reset, apply})
-                button->setEnabled(false);
             if (!selected)
             {
+                for (auto *button : {open, close, stop, reset, apply})
+                    button->setEnabled(false);
                 setpoint->setEnabled(false);
                 return;
             }
@@ -617,8 +617,9 @@ namespace WaterTest
             else
                 permission->setText(QStringLiteral("PLC 已授权 PC 手动操作"));
             const bool ball = device.kind == OverviewKind::BallValve;
-            for (auto *button : {open, close, stop, reset})
-                button->setVisible(ball || pump);
+            const bool air = device.kind == OverviewKind::AirValve;
+            open->setVisible(ball || air || pump);
+            close->setVisible(ball || air || pump);
             open->setText(pump ? QStringLiteral("启动") : QStringLiteral("打开"));
             close->setText(pump ? QStringLiteral("停止") : QStringLiteral("关闭"));
             stop->setVisible(ball);
@@ -626,27 +627,12 @@ namespace WaterTest
             apply->setVisible(device.kind == OverviewKind::Regulator || pump);
             apply->setText(pump ? QStringLiteral("设定频率") : QStringLiteral("应用开度"));
             setpoint->setVisible(device.kind == OverviewKind::Regulator || pump);
-            if (!available)
-                return;
-            if (ball)
-            {
-                const auto *raw = reinterpret_cast<const unsigned char *>(data.constData());
-                const bool moving = raw[336 + device.number - 1] != 0;
-                open->setEnabled(!moving);
-                close->setEnabled(!moving);
-                reset->setEnabled(!moving);
-                stop->setEnabled(true);
-            }
-            else if (pump)
-            {
-                open->setEnabled(true);
-                close->setEnabled(true);
-                apply->setEnabled(true);
-            }
-            else
-            {
-                apply->setEnabled(true);
-            }
+            const bool moving = available && ball && raw[336 + device.number - 1] != 0;
+            open->setEnabled(available && (ball ? !moving : air || pump));
+            close->setEnabled(available && (ball ? !moving : air || pump));
+            reset->setEnabled(available && ball && !moving);
+            stop->setEnabled(available && ball);
+            apply->setEnabled(available && !ball && !air);
         }
 
         void submit(int operation, double value)
@@ -692,6 +678,11 @@ namespace WaterTest
         impl.updated = new QLabel(QStringLiteral("未采集"));
         toolbar->addWidget(impl.updated);
         layout->addLayout(toolbar);
+        impl.plcStatus = new QLabel(QStringLiteral("PLC 状态：等待连接"));
+        impl.plcStatus->setObjectName("overviewPlcStatus");
+        impl.plcStatus->setWordWrap(true);
+        impl.plcStatus->setStyleSheet("QLabel#overviewPlcStatus { padding: 5px 8px; background: #e8eeee; color: #344b50; }");
+        layout->addWidget(impl.plcStatus);
         auto *body = new QHBoxLayout;
         impl.scene = new QGraphicsScene(this);
         impl.view = new OverviewView(impl.scene);
@@ -777,7 +768,7 @@ namespace WaterTest
         confirmResult->hide();
         side->addWidget(confirmResult);
         side->addStretch();
-        auto *notice = new QLabel(QStringLiteral("泵状态：I0.0～I0.3（状态位 A/B）\n频率给定：QW96/QW98，0～50 Hz"));
+        auto *notice = new QLabel(QStringLiteral("小泵：AO2 / Q0.0 / I0.0\n大泵：AO1 / Q0.1 / I0.1"));
         notice->setWordWrap(true);
         side->addWidget(notice);
         rightPaneLayout->addWidget(sidebar, 1);
@@ -787,6 +778,22 @@ namespace WaterTest
         connect(&impl.thread, &QThread::finished, impl.worker, &QObject::deleteLater);
         connect(impl.worker, &OverviewWorker::image, this, [this](const QByteArray &data, bool ready)
                 { m_impl->updateImage(data, ready); });
+        connect(impl.worker, &OverviewWorker::state, this, [this](bool connected, const QString &message)
+                {
+                const bool routine = message == QStringLiteral("正在连接 PLC…") ||
+                         message == QStringLiteral("已连接，等待有效快照") ||
+                                         message == QStringLiteral("在线 / PC 独立请求接口 v1") ||
+                                         message.startsWith(QStringLiteral("已读到有效快照（序号"));
+                if (!routine)
+                m_impl->lastDiagnostic = message;
+                const QString status = connected ? QStringLiteral("PLC 在线") : QStringLiteral("PLC 未连接");
+                const QString diagnostic = m_impl->lastDiagnostic.isEmpty()
+                               ? QString()
+                               : QStringLiteral("\n最近诊断：%1").arg(m_impl->lastDiagnostic);
+                m_impl->plcStatus->setText(status + diagnostic);
+                m_impl->plcStatus->setStyleSheet(connected
+                                 ? "QLabel#overviewPlcStatus { padding: 5px 8px; background: #e8eeee; color: #344b50; }"
+                                 : "QLabel#overviewPlcStatus { padding: 5px 8px; background: #f7e7e4; color: #8c3028; }"); });
         connect(impl.worker, &OverviewWorker::result, impl.result, &QLabel::setText);
         connect(impl.worker, &OverviewWorker::uncertainChanged, confirmResult, &QPushButton::setVisible);
         impl.thread.start();
@@ -799,12 +806,16 @@ namespace WaterTest
                 {
         if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Pump)
             m_impl->submit(4, 1);
-        else m_impl->submit(1, 1); });
+        else if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::AirValve)
+            m_impl->submit(6, 1);
+         else m_impl->submit(1, 1); });
         connect(impl.close, &QPushButton::clicked, this, [this]
                 {
         if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Pump)
             m_impl->submit(4, 0);
-        else m_impl->submit(1, 2); });
+        else if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::AirValve)
+            m_impl->submit(6, 0);
+         else m_impl->submit(1, 2); });
         connect(impl.stop, &QPushButton::clicked, this, [this]
                 { m_impl->submit(1, 0); });
         connect(impl.reset, &QPushButton::clicked, this, [this]

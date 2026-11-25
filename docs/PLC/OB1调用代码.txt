@@ -1,0 +1,121 @@
+"FB_WTS_RS485_GroupPolling_DB"(
+                               MasterBusy := "MB_MASTER_DB".BUSY,
+                               MasterDone := "MB_MASTER_DB".DONE,
+                               MasterError := "MB_MASTER_DB".ERROR,
+                               MasterStatus := "MB_MASTER_DB".STATUS,
+                               AOWriteRequest := "DB_WTS_VFD_ManualAO".Data.AOWriteRequest,
+                               AOWritePermit := "DB_WTS_VFD_ManualAO".Data.AOWritePermit,
+                               AOWriteAddress := "DB_WTS_VFD_ManualAO".Data.AOWriteAddress,
+                               AOWriteStart := "DB_WTS_VFD_ManualAO".Data.AOWriteStart,
+                               AOWriteLength := "DB_WTS_VFD_ManualAO".Data.AOWriteLength,
+                               AOWriteData := "DB_WTS_VFD_ManualAO".Data.AOWriteData,
+                               Req => #MB_Req,
+                               MbAddr => #MB_Addr,
+                               Mode => #MB_Mode,
+                               DataAddr => #MB_DataAddr,
+                               DataLen => #MB_DataLen,
+                               CurrentJob => #RS485_CurrentJob,
+                               DoneCount => #RS485_DoneCount,
+                               ErrorCount => #RS485_ErrorCount,
+                               AOWriteAccepted => "DB_WTS_VFD_ManualAO".Data.AOWriteAccepted,
+                               AOWriteBlocked => "DB_WTS_VFD_ManualAO".Data.AOWriteBlocked,
+                               AOWriteBusy => "DB_WTS_VFD_ManualAO".Data.AOWriteBusy,
+                               AOWriteDone => "DB_WTS_VFD_ManualAO".Data.AOWriteDone,
+                               AOWriteError => "DB_WTS_VFD_ManualAO".Data.AOWriteError,
+                               AOWriteStatus => "DB_WTS_VFD_ManualAO".Data.AOWriteLastStatus);
+
+"MB_MASTER_DB"(
+               REQ := #MB_Req,
+               MB_ADDR := #MB_Addr,
+               MODE := #MB_Mode,
+               DATA_ADDR := #MB_DataAddr,
+               DATA_LEN := #MB_DataLen,
+               DATA_PTR := "DB_WTS_RS485_Scratch".RxWords);
+
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[0] := "AI_Raw_0";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[1] := "AI_Raw_1";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[2] := "AI_Raw_2";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[3] := "AI_Raw_3";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[4] := "AI_Raw_4";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[5] := "AI_Raw_5";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[6] := "AI_Raw_6";
+
+"FB_WTS_RegValveAnalogIO_DB"(
+                             IOData := "DB_WTS_RegValveAnalogIO".Data,
+                             AO_UpdatePermit => #AO_UpdatePermit);
+
+IF "DB_WTS_RegValveAnalogIO".Data.Local_AO_UpdatePermit THEN
+    "AO_Raw_0" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[0];
+    "AO_Raw_1" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[1];
+    "AO_Raw_2" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[2];
+    "AO_Raw_3" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[3];
+END_IF;
+
+IF "DB_WTS_RegValveAnalogIO".Data.SR40_AO_UpdatePermit THEN
+    "AO_0" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[4];
+    "AO_1" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[5];
+    "AO_2" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[6];
+    "AO_3" := 0;
+END_IF;
+
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[0] := "SMART_DI_0";   //球阀 S1~S4
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[1] := "SMART_DI_1";   //球阀 S5~S8
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[2] := "SMART_DI_2";   //球阀 S9~S12
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[3] := "SMART_DI_5";   //球阀 S13~S15
+//"DB_WTS_SR40_ValveFeedback".DigitalStatus[4] := "SMART_DI_6";
+//"DB_WTS_SR40_ValveFeedback".DigitalStatus[5] := "SMART_DI_5";
+//"DB_WTS_SR40_ValveFeedback".DigitalStatus[6] := "SMART_DI_6";
+
+"FB_WTS_SR40_ValveFeedback_DB"(
+                               DeviceHealthy := TRUE,
+                               DigitalStatus := "DB_WTS_SR40_ValveFeedback".DigitalStatus,
+                               SR40Ready => "DB_WTS_SR40_ValveFeedback".Data.SR40Ready,
+                               ValveOpenLimit => "DB_WTS_SR40_ValveFeedback".Data.ValveOpenLimit,
+                               ValveCloseLimit => "DB_WTS_SR40_ValveFeedback".Data.ValveCloseLimit,
+                               ValveState => "DB_WTS_SR40_ValveFeedback".Data.ValveState,
+                               ValveDataValid => "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid);
+
+"FB_WTS_SR40_ValveControl_DB"(
+                              Feedback := "DB_WTS_SR40_ValveFeedback".Data,
+                              IOData := "DB_WTS_SR40_ValveControl".Data);
+
+"SMART_DO_0" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[0];
+"SMART_DO_1" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[1];
+"SMART_DO_2" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[2];
+
+"SMART_DO_3" := ("SMART_DO_3" AND BYTE#16#0F) OR
+("DB_WTS_SR40_ValveControl".Data.DigitalCommand[3] AND BYTE#16#F0);
+
+"SMART_DO_4" := ("SMART_DO_4" AND BYTE#16#FC) OR
+("DB_WTS_SR40_ValveControl".Data.DigitalCommand[4] AND BYTE#16#03);
+
+"FB_WTS_EngineeringData_DB"();
+
+#PcPermit[0] := TRUE;
+#PcPermit[1] := TRUE;
+#PcPermit[2] := TRUE;
+#PcPermit[3] := TRUE;
+
+#PumpStatus[0] := %I0.0;
+#PumpStatus[1] := %I0.1;
+
+"FB_WTS_PC_Overview_DB"(
+                        PcPermit := #PcPermit,
+                        PumpStatus := #PumpStatus,
+                        PumpMappingValid := TRUE,
+                        PumpStartRequest => #PumpStartRequest,
+                        PumpFrequencyRequest_Hz => #PumpFrequencyRequest_Hz,
+                        PumpFrequencyApplyRequest => #PumpFrequencyApplyRequest);
+
+"DB_WTS_VFD_ManualAO".Data.CommissioningEnable := TRUE;
+
+"FB_WTS_VFD_ManualAO_DB"(RemoteIOReady := TRUE,
+                         PCControlEnable := TRUE,
+                         PCFrequency_Hz := #PumpFrequencyRequest_Hz,
+                         PCApplyRequest := #PumpFrequencyApplyRequest,
+                         PCRunRequest := #PumpStartRequest,
+                         Data := "DB_WTS_VFD_ManualAO".Data,
+                         RunDO => #PumpRunDO);
+
+"Tag_9" := #PumpRunDO[0];
+"Tag_10" := #PumpRunDO[1];

@@ -7,6 +7,7 @@
 #include <QGraphicsScene>
 #include <QGraphicsItem>
 #include <QGraphicsEllipseItem>
+#include <QGraphicsLineItem>
 #include <QGraphicsRectItem>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsView>
@@ -20,6 +21,20 @@
 #include <QTimer>
 #include <QToolButton>
 #include <iostream>
+
+class ButtonStateObserver : public QObject
+{
+public:
+    int changes = 0;
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::EnabledChange || event->type() == QEvent::Show || event->type() == QEvent::Hide)
+            ++changes;
+        return QObject::eventFilter(watched, event);
+    }
+};
 
 int main(int argc, char **argv)
 {
@@ -70,6 +85,68 @@ int main(int argc, char **argv)
             !deviceOpen->isEnabled() && !deviceClose->isEnabled() &&
             !deviceStop->isEnabled() && !deviceReset->isEnabled();
         if (view) {
+            QGraphicsLineItem *smallPumpPipe = nullptr;
+            QGraphicsLineItem *largePumpPipe = nullptr;
+            QGraphicsLineItem *sharedPumpPipe = nullptr;
+            QGraphicsLineItem *commonPipe = nullptr;
+            QGraphicsLineItem *branchPipes[3] = {};
+            for (auto *item : view->scene()->items()) {
+                auto *pipe = qgraphicsitem_cast<QGraphicsLineItem *>(item);
+                if (!pipe) continue;
+                if (pipe->line() == QLineF(90, 110, 672, 110)) smallPumpPipe = pipe;
+                if (pipe->line() == QLineF(90, 270, 672, 270)) largePumpPipe = pipe;
+                if (pipe->line() == QLineF(90, 110, 90, 900)) sharedPumpPipe = pipe;
+                if (pipe->line() == QLineF(250, 900, 400, 900)) commonPipe = pipe;
+                if (pipe->line() == QLineF(90, 740, 1290, 740)) branchPipes[0] = pipe;
+                if (pipe->line() == QLineF(90, 580, 1290, 580)) branchPipes[1] = pipe;
+                if (pipe->line() == QLineF(90, 420, 1290, 420)) branchPipes[2] = pipe;
+            }
+            valid = valid && smallPumpPipe && largePumpPipe && sharedPumpPipe && commonPipe &&
+                branchPipes[0] && branchPipes[1] && branchPipes[2];
+            if (smallPumpPipe && largePumpPipe && sharedPumpPipe && commonPipe &&
+                branchPipes[0] && branchPipes[1] && branchPipes[2]) {
+                QByteArray snapshot(512, '\0');
+                snapshot[362] = 3;
+                snapshot[352] = 1;
+                panel.testUpdateImage(snapshot, false);
+                valid = valid && smallPumpPipe->pen().color() == QColor("#247b9b") &&
+                    largePumpPipe->pen().color() == QColor("#84939a") &&
+                    sharedPumpPipe->pen().color() == QColor("#247b9b") &&
+                    commonPipe->pen().color() == QColor("#247b9b");
+                snapshot[352] = 0;
+                snapshot[353] = 1;
+                panel.testUpdateImage(snapshot, false);
+                valid = valid && smallPumpPipe->pen().color() == QColor("#84939a") &&
+                    largePumpPipe->pen().color() == QColor("#247b9b") &&
+                    sharedPumpPipe->pen().color() == QColor("#247b9b") &&
+                    commonPipe->pen().color() == QColor("#247b9b");
+                snapshot[353] = 0;
+                panel.testUpdateImage(snapshot, false);
+                valid = valid && sharedPumpPipe->pen().color() != QColor("#247b9b") &&
+                    commonPipe->pen().color() != QColor("#247b9b");
+                snapshot[352] = 1;
+                for (int valve = 6; valve <= 15; ++valve)
+                    snapshot[208 + (valve - 1) * 2] = 3;
+                panel.testUpdateImage(snapshot, false);
+                for (auto *pipe : branchPipes)
+                    valid = valid && pipe->pen().color() == QColor("#247b9b");
+                snapshot[208 + (9 - 1) * 2] = 2;
+                panel.testUpdateImage(snapshot, false);
+                valid = valid && branchPipes[0]->pen().color() == QColor("#247b9b") &&
+                    branchPipes[1]->pen().color() != QColor("#247b9b") &&
+                    branchPipes[2]->pen().color() == QColor("#247b9b");
+                snapshot[208 + (9 - 1) * 2] = 3;
+                snapshot[184] = '\x3f';
+                snapshot[185] = '\0';
+                snapshot[186] = '\0';
+                snapshot[187] = '\0';
+                snapshot[188] = 1;
+                panel.testUpdateImage(snapshot, false);
+                valid = valid && branchPipes[0]->pen().color() == QColor("#16845b") &&
+                    branchPipes[1]->pen().color() == QColor("#247b9b") &&
+                    branchPipes[2]->pen().color() == QColor("#247b9b");
+                panel.testUpdateImage({}, false);
+            }
             QGraphicsItem *valve = nullptr;
             for (auto *item : view->scene()->items())
                 if (item->data(0).toString() == "S1") valve = item;
@@ -110,8 +187,8 @@ int main(int argc, char **argv)
         if (view) {
             QMap<QString, QPointF> positions;
             QSet<int> pipeNumbers;
-            QMap<int, QPointF> pipeNumberPositions;
             QSet<QString> internalBallKeys;
+            QSet<QString> airValveKeys;
             for (auto *item : view->scene()->items())
             {
                 const QString key = item->data(0).toString();
@@ -124,6 +201,11 @@ int main(int argc, char **argv)
                     internalBallKeys.insert(key);
                     valid = valid && item->toolTip() == QStringLiteral("阀%1").arg(key.mid(1));
                 }
+                else if (key.startsWith('A'))
+                {
+                    airValveKeys.insert(key);
+                    valid = valid && item->toolTip() == QStringLiteral("气路电磁阀%1").arg(key.mid(1));
+                }
                 else if (key.size() > 1 && key.at(0) == 'P' && key.mid(1).toInt() > 0)
                     valid = valid && item->toolTip() == QStringLiteral("压感%1").arg(key.mid(1));
                 else if (key.startsWith("TEMP"))
@@ -135,10 +217,10 @@ int main(int argc, char **argv)
                 {
                     const int pipeNumber = badge->data(0).toString().section('-', 2).toInt();
                     pipeNumbers.insert(pipeNumber);
-                    pipeNumberPositions.insert(pipeNumber, badge->rect().center() + badge->pos());
                 }
             }
             valid = valid && internalBallKeys.size() == 15 &&
+                airValveKeys == QSet<QString>({"A1", "A2", "A3"}) &&
                 positions.contains("WaterSource") && !positions.contains("Tank1") && !positions.contains("Tank2") &&
                 positions.contains("S1") && positions.contains("S3") &&
                 positions["WaterSource"] == QPointF(740, 190) &&
@@ -153,11 +235,7 @@ int main(int argc, char **argv)
                 positions["S15"].x() > 900 && positions["S8"].x() > 900 && positions["S11"].x() > 900;
             const QRectF sceneRect = view->scene()->sceneRect();
             valid = valid && sceneRect.bottom() - (positions["T1"].y() + 76) >= 60;
-            valid = valid && pipeNumbers.size() == 8 && !pipeNumbers.contains(3);
-            valid = valid && pipeNumberPositions[4].y() == 900 && pipeNumberPositions[5].y() == 900 &&
-                pipeNumberPositions[6].y() == 900 && pipeNumberPositions[4].x() < positions["P3"].x() &&
-                pipeNumberPositions[5].x() < positions["S5"].x() && pipeNumberPositions[6].x() < positions["T1"].x() &&
-                pipeNumberPositions[4].x() < pipeNumberPositions[5].x() && pipeNumberPositions[5].x() < pipeNumberPositions[6].x();
+            valid = valid && pipeNumbers.isEmpty();
             if (view) {
                 int branchTaps = 0;
                 int branchPipes = 0;
@@ -215,7 +293,7 @@ int main(int argc, char **argv)
                     view->scene()->sendEvent(item, &event);
                 }
             }
-            valid = valid && devices == 13 && visiblePipeNumbers.size() == 1 && visiblePipeNumbers.contains(9) &&
+            valid = valid && devices == 14 && visiblePipeNumbers.isEmpty() &&
                 visibleDeviceKeys.contains("DN25") && !visibleDeviceKeys.contains("P3") &&
                 !visibleDeviceKeys.contains("S5") && !visibleDeviceKeys.contains("T1") &&
                 filter->currentText() == QStringLiteral("DN25");
@@ -258,6 +336,22 @@ int main(int argc, char **argv)
         }
         valid = valid && frequency && frequency->minimum() == 0.0 && frequency->maximum() == 50.0 &&
             frequency->suffix() == QStringLiteral(" Hz") && hasPumpStart && hasPumpStop && hasPumpSet;
+        if (deviceOpen && deviceClose && deviceStop && deviceReset && deviceApply) {
+            QByteArray snapshot(512, '\0');
+            snapshot[2] = 1;
+            snapshot[362] = 3;
+            panel.testUpdateImage(snapshot, true);
+            valid = valid && deviceOpen->isEnabled() && deviceClose->isEnabled() && deviceApply->isEnabled() &&
+                !deviceStop->isVisible() && !deviceReset->isVisible();
+            ButtonStateObserver observer;
+            for (auto *button : {deviceOpen, deviceClose, deviceStop, deviceReset, deviceApply})
+                button->installEventFilter(&observer);
+            panel.testUpdateImage(snapshot, true);
+            valid = valid && observer.changes == 0;
+            for (auto *button : {deviceOpen, deviceClose, deviceStop, deviceReset, deviceApply})
+                button->removeEventFilter(&observer);
+            panel.testUpdateImage({}, false);
+        }
         panel.resize(1024, 768);
         save("overview-compact.bmp");
         app.processEvents();

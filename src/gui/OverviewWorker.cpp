@@ -107,13 +107,13 @@ namespace WaterTest
         for (int index = 0; index < 2; ++index)
         {
             const uint8_t stateBits = raw[352 + index];
-            if (raw[362] == 0)
+            if ((raw[362] & (1u << index)) == 0)
                 continue;
             FrequencyPump pump;
             pump.id = static_cast<uint16_t>(index + 1);
-            pump.name = index == 0 ? "大泵" : "小泵";
+            pump.name = index == 0 ? "小泵" : "大泵";
             pump.isRunning = (stateBits & 0x01u) != 0;
-            pump.status = (stateBits & 0x02u) ? DeviceStatus::FAULT : DeviceStatus::ONLINE;
+            pump.status = DeviceStatus::ONLINE;
             pump.frequency = overviewReal(raw + 354 + index * 4);
             pump.timestamp = now;
             pumps.push_back(pump);
@@ -373,9 +373,12 @@ namespace WaterTest
             return;
         }
         const auto *raw = reinterpret_cast<const unsigned char *>(snapshot.constData());
-        const auto kind = operation == 3 ? OverviewKind::Regulator : ((operation == 4 || operation == 5) ? OverviewKind::Pump : OverviewKind::BallValve);
+        const auto kind = operation == 3 ? OverviewKind::Regulator : operation == 6 ? OverviewKind::AirValve
+                                                                                    : ((operation == 4 || operation == 5) ? OverviewKind::Pump : OverviewKind::BallValve);
         const int group = overviewGroup(kind, device);
-        if (group < 0 || !(raw[2] & (1 << group)) || raw[405] != 0 ||
+        const bool pumpMappingReady = kind != OverviewKind::Pump ||
+                                      ((raw[362] & (1u << (device - 1))) != 0);
+        if (group < 0 || !pumpMappingReady || !(raw[2] & (1 << group)) || raw[405] != 0 ||
             overviewUInt(raw + 392, 4) != overviewUInt(raw + 400, 4))
         {
             emit result(QStringLiteral("未发送：PLC 未授予该分区 PC 控制权，或上次请求尚未完成"));

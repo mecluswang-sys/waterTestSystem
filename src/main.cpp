@@ -128,7 +128,7 @@ int main(int argc, char *argv[])
     qInfo() << "[Config] load config/system.conf" << (configOk ? "OK" : "FAIL");
 
     app.setApplicationName("Water Test System");
-    app.setApplicationVersion("2.0");
+    app.setApplicationVersion(WATERTEST_VERSION);
     app.setOrganizationName("WaterTest");
 
     // Parse command line arguments

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(WaterTestSystem VERSION 1.0.0 LANGUAGES CXX)
+project(WaterTestSystem VERSION 0.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ set(HEADERS
 
 # 创建可执行文件
 add_executable(${PROJECT_NAME} ${SOURCES} ${HEADERS})
+target_compile_definitions(${PROJECT_NAME} PRIVATE WATERTEST_VERSION="V${PROJECT_VERSION}")
 
 include(CTest)
 if(BUILD_TESTING)

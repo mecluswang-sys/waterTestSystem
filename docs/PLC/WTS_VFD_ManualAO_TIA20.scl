@@ -1,0 +1,245 @@
+// ============================================================================
+// 变频器手动模拟量输出控制
+// 适用对象：西门子 TIA Portal V20，水介质电磁阀测试系统
+// 功能：
+//   1. 将大泵 AO1、小泵 AO2 的给定转换为 DAM99 单 WORD 电流值；
+//   2. 向外部模拟量写入服务发出写请求，并跟踪写入完成状态；
+//   3. 仅在总使能、远程 I/O 就绪且写入成功后允许运行。
+//
+/// 说明：本文件只负责控制请求与状态管理，不负责具体 Modbus/TCP 或远程 I/O 通信。
+/// AOWrite* 信号需要由上层 PLC 逻辑或通信功能块驱动并回写。
+// ============================================================================
+
+// 手动模拟量控制使用的数据结构。
+// Boolean 状态按照“请求 / 许可 / 过程状态 / 结果”分类，便于 HMI 显示和故障诊断。
+TYPE "UDT_WTS_VFD_ManualAO"
+VERSION : 0.1
+   STRUCT
+      // 控制条件
+      CommissioningEnable : BOOL; // 唯一人工总开关；未验证前保持 FALSE，验证后保持 TRUE
+      ApplyRequest     : ARRAY[0..1] OF BOOL; // 0=小泵，1=大泵
+      RunRequest       : ARRAY[0..1] OF BOOL;
+      ResetFault       : BOOL; // 故障复位请求
+      Setpoint_mA      : ARRAY[0..1] OF REAL; // 0=小泵 AO2，1=大泵 AO1；两路均 4.0～20.0 mA
+      AO2Hold_mA       : REAL; // AO2 保持给定；完整双通道帧使用当前小泵给定
+
+      // 现场运行反馈
+      RunningFeedback  : ARRAY[0..1] OF BOOL; // 0=小泵 I0.0，1=大泵 I0.1
+      RunOutput        : ARRAY[0..1] OF BOOL; // 0=Q0.0，1=Q0.1
+      RunMismatch      : ARRAY[0..1] OF BOOL;
+
+      // 高层写入状态，用于业务逻辑和 HMI
+      WriteQueued      : BOOL; // 写入请求已排队，等待通信服务处理
+      WritePending     : BOOL; // 当前存在尚未完成的写入任务
+      WriteApplied     : BOOL; // 最新模拟量设定已成功应用
+      WriteBlocked     : BOOL; // 本次请求因前置条件不满足而被拒绝
+      WriteFault       : BOOL; // 模拟量写入发生错误
+      WriteStatus      : WORD; // 最近一次写入结果状态码
+
+      // 与实际模拟量/寄存器写入服务之间的接口
+      AOWriteRequest   : BOOL; // 请求通信服务写入
+      AOWritePermit    : BOOL; // 当前允许发起模拟量写入
+      AOWriteAddress   : USINT; // 从站地址；本实现固定为 99
+      AOWriteStart     : UINT; // 起始寄存器地址；16#0050（大泵 AO1）
+      AOWriteLength    : UINT; // 单泵设定写 1 WORD；同时应用两泵时写 2 WORD
+      AOWriteData      : ARRAY[0..3] OF WORD; // 单泵时 [0] 为目标值；双泵时 [0]=大泵、[1]=小泵
+      AOWriteAccepted  : BOOL; // 通信服务已接受请求
+      AOWriteBusy      : BOOL; // 通信服务忙
+      AOWriteDone      : BOOL; // 写入成功完成
+      AOWriteError     : BOOL; // 写入失败
+      AOWriteBlocked   : BOOL; // 通信服务拒绝请求
+      AOWriteLastStatus : WORD; // 通信服务返回的最近一次状态码
+   END_STRUCT;
+END_TYPE
+
+// 手动控制数据块。
+// 使用非优化布局，可按固定偏移由外部程序读取或映射，但本文件未定义 PC 接口偏移。
+DATA_BLOCK "DB_WTS_VFD_ManualAO"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_VFD_ManualAO";
+   END_VAR
+BEGIN
+   // 初始化为安全状态：未完成联调验证、请求清零。
+   Data.CommissioningEnable := FALSE;
+   Data.ApplyRequest[0] := FALSE;
+   Data.ApplyRequest[1] := FALSE;
+   Data.RunRequest[0] := FALSE;
+   Data.RunRequest[1] := FALSE;
+   Data.ResetFault := FALSE;
+   Data.Setpoint_mA[0] := 4.0;
+   Data.Setpoint_mA[1] := 4.0;
+   Data.AOWriteRequest := FALSE;
+   Data.AOWritePermit := FALSE;
+   Data.WriteQueued := FALSE;
+   Data.WritePending := FALSE;
+   Data.WriteApplied := FALSE;
+END_DATA_BLOCK
+
+// 手动模拟量应用与运行控制功能块。
+/// 调用方需要：
+///   1. 提供远程 I/O 就绪信号和运行反馈；
+///   2. 将 RunDO 映射到经安全仲裁后的实际输出；
+///   3. 将 AOWriteRequest/AOWriteData 提交给通信服务；
+///   4. 将通信服务的 Accepted/Busy/Done/Error/Blocked 结果回写到 Data。
+FUNCTION_BLOCK "FB_WTS_VFD_ManualAO"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      RemoteIOReady    : BOOL; // 远程 I/O 通信正常
+      RunningFeedback  : ARRAY[0..1] OF BOOL; // 0=小泵 I0.0，1=大泵 I0.1
+      PCControlEnable  : BOOL; // PC 总览已获小泵(Pump1)控制许可且映射有效
+      PCFrequency_Hz   : ARRAY[0..1] OF REAL; // 小泵、大泵 0..50 Hz
+      PCApplyRequest   : ARRAY[0..1] OF BOOL;
+      PCRunRequest     : ARRAY[0..1] OF BOOL;
+   END_VAR
+   VAR_IN_OUT
+      Data : "UDT_WTS_VFD_ManualAO";
+   END_VAR
+   VAR_OUTPUT
+      RunDO : ARRAY[0..1] OF BOOL; // 0=Q0.0 小泵，1=Q0.1 大泵
+   END_VAR
+   VAR
+      ApplyEdge : ARRAY[0..1] OF R_TRIG;
+      PCApplyEdge : ARRAY[0..1] OF R_TRIG;
+      PCControlActive : BOOL; // 上一扫描 PC 是否拥有控制权，用于检测控制权撤销
+   END_VAR
+   VAR_TEMP
+      SetpointValid : BOOL;
+      PCFrequencyValid : BOOL;
+      LargeValid : BOOL;
+      SmallValid : BOOL;
+      PumpIndex : INT;
+      ApplyIndex : INT;
+      ApplyCount : INT;
+      ApplyAny : BOOL;
+   END_VAR
+ BEGIN
+   // 默认寄存器基址为 0x0050；单泵应用时按目标泵选择 0x0050 或 0x0051。
+   RunDO[0] := FALSE;
+   RunDO[1] := FALSE;
+   Data.AOWriteAddress := 99;
+   Data.AOWriteStart := 16#0050;
+   Data.AOWriteLength := 2;
+   Data.RunningFeedback := RunningFeedback;
+   #ApplyAny := FALSE;
+   #ApplyCount := 0;
+   #ApplyIndex := 0;
+   FOR #PumpIndex := 0 TO 1 DO
+      #PCApplyEdge[#PumpIndex](CLK := PCApplyRequest[#PumpIndex]);
+      #ApplyEdge[#PumpIndex](CLK := Data.ApplyRequest[#PumpIndex] OR
+         (PCControlEnable AND #PCApplyEdge[#PumpIndex].Q));
+      IF #PCApplyEdge[#PumpIndex].Q AND
+         (PCFrequency_Hz[#PumpIndex] >= 0.0) AND (PCFrequency_Hz[#PumpIndex] <= 50.0) THEN
+         IF #PumpIndex = 0 THEN
+            Data.Setpoint_mA[0] := 4.0 + PCFrequency_Hz[0] * 16.0 / 50.0;
+         ELSE
+            Data.Setpoint_mA[1] := 4.0 + PCFrequency_Hz[1] * 16.0 / 50.0;
+         END_IF;
+      END_IF;
+      IF #ApplyEdge[#PumpIndex].Q THEN
+         #ApplyAny := TRUE;
+         #ApplyCount := #ApplyCount + 1;
+         #ApplyIndex := #PumpIndex;
+      END_IF;
+   END_FOR;
+   IF #PCControlActive AND NOT PCControlEnable THEN
+      Data.RunRequest[0] := FALSE;
+      Data.RunRequest[1] := FALSE;
+   END_IF;
+   IF PCControlEnable THEN
+      Data.RunRequest[0] := PCRunRequest[0];
+      Data.RunRequest[1] := PCRunRequest[1];
+   END_IF;
+   #PCControlActive := PCControlEnable;
+   #SmallValid := (Data.Setpoint_mA[0] >= 4.0) AND (Data.Setpoint_mA[0] <= 20.0);
+   #LargeValid := (Data.Setpoint_mA[1] >= 4.0) AND (Data.Setpoint_mA[1] <= 20.0);
+   #SetpointValid := #SmallValid AND #LargeValid;
+   // DAM99 单 WORD 按 0.001 mA 表示；完整写入同时更新两个相邻通道寄存器。
+   IF NOT Data.WritePending AND NOT Data.AOWriteBusy AND
+      NOT Data.AOWriteRequest AND #SetpointValid THEN
+      Data.AOWriteData[0] := UINT_TO_WORD(REAL_TO_UINT(Data.Setpoint_mA[1] * 1000.0));
+      Data.AOWriteData[1] := UINT_TO_WORD(REAL_TO_UINT(Data.Setpoint_mA[0] * 1000.0));
+   END_IF;
+
+   // 每周期先默认取消脉冲请求；排队逻辑会在本周期后部重新保持有效请求。
+   Data.AOWriteRequest := FALSE;
+   Data.AOWritePermit := Data.CommissioningEnable AND RemoteIOReady AND
+                         #SetpointValid;
+
+   // 仅在非运行、非待处理写入状态下允许复位写入故障。
+   IF Data.ResetFault AND NOT Data.RunRequest[0] AND NOT Data.RunRequest[1] AND NOT Data.WritePending THEN
+      Data.WriteFault := FALSE;
+      Data.WriteBlocked := FALSE;
+      Data.WriteStatus := WORD#16#0000;
+   END_IF;
+
+   // 消费通信服务的结果。Accepted 表示已接管，但任务仍等待 Done/Error/Blocked。
+   IF Data.WritePending THEN
+      IF Data.AOWriteAccepted THEN
+         Data.WriteQueued := FALSE;
+      ELSIF Data.AOWriteDone THEN
+         Data.WriteQueued := FALSE;
+         Data.WritePending := FALSE;
+         Data.WriteApplied := TRUE;
+         Data.WriteFault := FALSE;
+         Data.WriteStatus := Data.AOWriteLastStatus;
+      ELSIF Data.AOWriteError THEN
+         Data.WriteQueued := FALSE;
+         Data.WritePending := FALSE;
+         Data.WriteApplied := FALSE;
+         Data.WriteFault := TRUE;
+         Data.WriteStatus := Data.AOWriteLastStatus;
+      ELSIF Data.AOWriteBlocked THEN
+         Data.WriteQueued := FALSE;
+         Data.WritePending := FALSE;
+         Data.WriteApplied := FALSE;
+         Data.WriteBlocked := TRUE;
+         Data.WriteStatus := Data.AOWriteLastStatus;
+      END_IF;
+   END_IF;
+
+   // 失去总使能或远程 I/O 时撤销运行请求；AO 写故障只记录，不联锁启停。
+   IF NOT Data.CommissioningEnable OR NOT RemoteIOReady THEN
+      Data.RunRequest[0] := FALSE;
+      Data.RunRequest[1] := FALSE;
+   END_IF;
+
+   // “应用设定值”上升沿：检查全部前置条件后建立写入任务。
+   IF #ApplyAny THEN
+      IF NOT Data.CommissioningEnable OR NOT RemoteIOReady OR NOT #SetpointValid OR
+         Data.WritePending OR Data.AOWriteBusy THEN
+         Data.WriteBlocked := TRUE;
+       ELSE
+          IF #ApplyCount > 1 THEN
+             Data.AOWriteStart := 16#0050;
+             Data.AOWriteLength := 2;
+          ELSE
+             Data.AOWriteStart := 16#0050 + INT_TO_UINT(1 - #ApplyIndex);
+             Data.AOWriteLength := 1;
+             Data.AOWriteData[0] := UINT_TO_WORD(
+                REAL_TO_UINT(Data.Setpoint_mA[#ApplyIndex] * 1000.0));
+          END_IF;
+          Data.AOWriteRequest := TRUE;
+          Data.WriteQueued := TRUE;
+          Data.WritePending := TRUE;
+          Data.WriteApplied := FALSE;
+          Data.WriteBlocked := FALSE;
+      END_IF;
+   END_IF;
+
+   // 未被通信服务接管前持续保持请求，避免单扫描周期请求脉冲丢失。
+   IF Data.WriteQueued AND NOT Data.AOWriteAccepted AND
+      NOT Data.AOWriteDone AND NOT Data.AOWriteError AND NOT Data.AOWriteBlocked THEN
+      Data.AOWriteRequest := TRUE;
+   END_IF;
+
+   // 启停与频率写入独立；运行中设置频率不改变 RUN 输出。
+   RunDO[0] := Data.CommissioningEnable AND Data.RunRequest[0] AND RemoteIOReady;
+   RunDO[1] := Data.CommissioningEnable AND Data.RunRequest[1] AND RemoteIOReady;
+   Data.RunOutput[0] := RunDO[0];
+   Data.RunOutput[1] := RunDO[1];
+   Data.RunMismatch[0] := RunDO[0] AND NOT RunningFeedback[0];
+   Data.RunMismatch[1] := RunDO[1] AND NOT RunningFeedback[1];
+END_FUNCTION_BLOCK
