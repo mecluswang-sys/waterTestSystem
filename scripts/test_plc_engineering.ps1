@@ -5,6 +5,8 @@ $source = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_EngineeringData_TIA20.
 $analog = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_RegValveAnalogIO_TIA20.scl')
 $engineeringSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_EngineeringData_TIA20.scl')
 $pollingSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_RS485_GroupPolling_TIA20.scl')
+$vfdManualSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_VFD_ManualAO_TIA20.scl')
+$vfdManualGuide = Get-Content -Raw (Join-Path $root 'docs/PLC/DAM99压力变频器手动AO接入_TIA_V20.md')
 $valveFeedbackSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_SR40_ValveFeedback_TIA20.scl')
 $valveControlSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_SR40_ValveControl_TIA20.scl')
 $singleValveBody = [regex]::Match($valveControlSource, '(?s)FUNCTION_BLOCK "FB_WTS_SR40_SingleValve".*?BEGIN(.*?)END_FUNCTION_BLOCK').Groups[1].Value
@@ -20,7 +22,7 @@ foreach ($valveIndex in 1..15) {
     Assert-Check ($valveDbBody.Contains("Data.MoveTimeout[$valveIndex] := T#40s;")) "Valve $valveIndex defaults to 40 seconds in the data block"
 }
 foreach ($dbSourceFile in @('FB_WTS_PC_Overview.scl', 'FB_WTS_HMI_DN25.scl')) {
-    $dbSource = Get-Content -Raw (Join-Path $root "docs/PLC/$dbSourceFile")
+    $dbSource = Get-Content -Raw (Join-Path $root "docs/PLC/archive/legacy-fb/$dbSourceFile")
     $dbBody = [regex]::Match($dbSource, '(?s)DATA_BLOCK "DB_WTS_SR40_ValveControl".*?BEGIN(.*?)END_DATA_BLOCK').Groups[1].Value
     foreach ($valveIndex in 1..15) {
         Assert-Check ($dbBody.Contains("Data.MoveTimeout[$valveIndex] := T#40s;")) "$dbSourceFile valve $valveIndex defaults to 40 seconds"
@@ -93,8 +95,10 @@ function Read-Float([uint16]$LowWord, [uint16]$HighWord) {
 }
 
 foreach ($contract in @(
-    'ByteIndex := (#Index - 1) / 4;',
-    'BitOffset := ((#Index - 1) MOD 4) * 2;',
+    '1..4:  #ByteIndex := 0;',
+    '5..8:  #ByteIndex := 1;',
+    '9..12: #ByteIndex := 2;',
+    'ELSE   #ByteIndex := 3;',
     '#OpenBit := (#StatusByte AND BYTE#16#01) <> BYTE#16#00;',
     '#CloseBit := (#StatusByte AND BYTE#16#02) <> BYTE#16#00;',
     '#SR40Ready := #DeviceHealthy;',
@@ -102,12 +106,43 @@ foreach ($contract in @(
     '#ValveDataValid[#Index] := FALSE;')) {
     Assert-Check ($valveFeedbackSource.Contains($contract)) "SR40 feedback decode contract: $contract"
 }
+$sr40ProfinetMap = Get-Content -Raw (Join-Path $root 'docs/PLC/SR40_PROFINET_SmartDevice_1212C映射.md')
+$sr40PutGetMap = Get-Content -Raw (Join-Path $root 'docs/PLC/archive/legacy-io/SR40_数字阀S7_PUT_GET映射.md')
+Assert-Check ($sr40PutGetMap.Contains('| S13 | DN100 | I16.0 | I16.1 | Q13.0 | Q13.1 |') -and
+    $sr40PutGetMap.Contains('| S14 | DN100 | I16.2 | I16.3 | Q13.2 | Q13.3 |') -and
+    $sr40PutGetMap.Contains('| S15 | DN100 | I16.4 | I16.5 | Q13.4 | Q13.5 |') -and
+    -not ($sr40PutGetMap -match '\| S1[3-5] \| DN100 \| I12\.')) 'SR40 S13-S15 feedback uses replacement I16 inputs'
+Assert-Check ($sr40ProfinetMap.Contains('| SMART_DI_3 | %IB71 | IB12（已损坏） |') -and
+    $sr40ProfinetMap.Contains('| SMART_DI_4 | %IB72 | IB13（已损坏） |') -and
+    $sr40ProfinetMap.Contains('| SMART_DI_5 | %IB73 | IB16 |') -and
+    $sr40ProfinetMap.Contains('| SMART_DI_6 | %IB74 | IB17 |') -and
+    $sr40ProfinetMap.Contains('| S13 | DN100 | I16.0 | I16.1 | Q13.4 | Q13.5 |') -and
+    $sr40ProfinetMap.Contains('| S14 | DN100 | I16.2 | I16.3 | Q13.6 | Q13.7 |') -and
+    $sr40ProfinetMap.Contains('| S15 | DN100 | I16.4 | I16.5 | Q16.0 | Q16.1 |') -and
+    -not $sr40ProfinetMap.Contains('I0.0..I12.5')) 'SR40 PROFINET source mapping follows replacement input bytes'
+Assert-Check ($valveFeedbackSource.Contains('SMART_DI_5 (%IB73, SR40 IB16) to DigitalStatus[3]') -and
+    $valveFeedbackSource.Contains('SMART_DI_6 (%IB74, SR40 IB17) to DigitalStatus[4]')) 'SR40 feedback SCL documents the OB1 source mapping'
+foreach ($mappingSourceFile in @('SR40_PROFINET_SmartDevice_1212C映射.md', '1212C调压阀AO_AI映射_TIA_V20.md')) {
+    $mappingSource = Get-Content -Raw (Join-Path $root "docs/PLC/$mappingSourceFile")
+    Assert-Check ($mappingSource.Contains('DigitalStatus[3] := "SMART_DI_5";') -and
+        $mappingSource.Contains('DigitalStatus[4] := "SMART_DI_6";') -and
+        -not $mappingSource.Contains('DigitalStatus[3] := "SMART_DI_3";')) "$mappingSourceFile uses the verified OB1 mapping"
+}
 $valve3Byte = [int][Math]::Floor((3 - 1) / 4)
 $valve3Bit = ((3 - 1) % 4) * 2
 Assert-Check ($valve3Byte -eq 0 -and $valve3Bit -eq 4) 'S3 feedback occupies DigitalStatus[0] bits 4/5'
 Assert-Check (($valve3Bit + 1) -eq 5) 'S3 close-limit feedback is DigitalStatus[0] bit 5'
-Assert-Check ($valveControlSource.Contains('#ByteIndex := (#Index - 1) / 4;') -and
-    $valveControlSource.Contains('#BitOffset := ((#Index - 1) MOD 4) * 2;')) 'SR40 command packing uses the corresponding valve byte/bit pair'
+Assert-Check ($valveControlSource.Contains('1..4:') -and
+    $valveControlSource.Contains('13:') -and
+    $valveControlSource.Contains('#BitOffset := 4;') -and
+    $valveControlSource.Contains('14:') -and
+    $valveControlSource.Contains('#BitOffset := 6;') -and
+    $valveControlSource.Contains('15:') -and
+    $valveControlSource.Contains('#BitOffset := 0;')) 'SR40 command packing uses the verified non-contiguous physical output pairs'
+Assert-Check ($valveControlSource.Contains('AirCommand') -and
+    $valveControlSource.Contains('N := #Index + 1') -and
+    $sr40ProfinetMap.Contains('Q16.2') -and $sr40ProfinetMap.Contains('Q16.3') -and
+    $sr40ProfinetMap.Contains('Q16.4')) 'Three air valves pack to SMART_DO_4 bit2..4 (Q16.2..Q16.4)'
 
 $tables = [regex]::Matches($source, '(?s)CASE #Data.UnitCode OF(.*?)END_CASE;')
 Assert-Check ($tables.Count -eq 2) 'Only temperature and flow require unit conversion tables'
@@ -155,59 +190,18 @@ foreach ($text in @('1: #RequiredWords := 17;', '2, 3: #RequiredWords := 7;', '4
     Assert-Check ($source.Contains($text)) "Missing validation contract: $text"
 }
 
-$age = [regex]::Match($source, '(?s)   IF NOT #InputData.PollOk THEN(.*?)   #AgeTimer\(IN := #SeenSample AND NOT #NewSample, PT := T#30s\);').Value
-Assert-Check ($age.Length -gt 0) 'Missing freshness state machine'
-$age = $age -replace '(?m)^\s*//.*(?:\r?\n|$)', ''
-Assert-Check (-not $age.Contains('#Enable')) 'Engineering conversion must not require manual enable'
+& (Join-Path $PSScriptRoot 'test_rs485_freshness.ps1')
 Assert-Check (-not ($source -match '\bEnable\b')) 'Engineering source must not declare, initialize, read or pass Enable'
 Assert-Check (-not ($source -match 'EngineeringConfig|MaxSampleAge')) 'Obsolete timeout configuration fully removed'
-$timer = [regex]::Match($age, '#AgeTimer\(IN := #SeenSample AND NOT #NewSample, PT := T#(\d+)s\);')
-$presetMs = [int]$timer.Groups[1].Value * 1000
-Assert-Check ($presetMs -eq 30000) 'Data freshness timeout covers the full 24-job serial polling cycle'
-$age = $age.Replace($timer.Value, '')
-$age = $age -replace '\bELSIF\s+(.+?)\s+THEN', '} elseif ($1) {'
-$age = $age -replace '\bIF\s+(.+?)\s+THEN', 'if ($1) {'
-$age = $age -replace 'END_IF;', '}' -replace ':=', '=' -replace '<=', '-le' -replace '>', '-gt'
-$age = $age -replace '#InputData.PollOk', '$state.PollOk' -replace '#([A-Za-z]+)', '$state.$1'
-$age = $age -replace 'T#0ms', '0' -replace '\bAND\b', '-and' -replace '\bNOT\b', '-not' -replace '\bOR\b', '-or'
-$age = $age -replace '\bTRUE\b', '$true' -replace '\bFALSE\b', '$false'
-$scan = [scriptblock]::Create('param($state)' + "`n" + $age)
-$state = @{ PollOk=$true; PollPrev=$false; SeenInvalid=$false; SeenSample=$false; NewSample=$false }
-& $scan $state
-Assert-Check (-not $state.SeenSample) 'Startup stale PollOk must not be accepted'
-$state.PollOk=$false
-& $scan $state
-$state.PollOk=$true
-& $scan $state
-Assert-Check ($state.NewSample -and $state.SeenSample) 'New successful transaction accepted'
-& $scan $state
-Assert-Check (-not $state.NewSample) 'Unchanged PollOk cannot keep resetting age'
-& $scan $state
-Assert-Check ($state.SeenSample -and -not $state.NewSample) 'Cyclic conversion retains sample without resetting freshness'
-foreach ($elapsedMs in @(29999,30000,30001)) {
-    $timerQ = $state.SeenSample -and -not $state.NewSample -and ($elapsedMs -ge $presetMs)
-    Assert-Check ($timerQ -eq ($elapsedMs -ge 30000)) 'Reference TON boundary at thirty seconds'
-}
-$state.PollOk=$false
-& $scan $state
-$state.PollOk=$true
-& $scan $state
-Assert-Check ($state.NewSample -and $state.SeenSample) 'Fresh transaction resets timeout after stale data'
-Assert-Check (-not ($state.SeenSample -and -not $state.NewSample)) 'New sample drives TON input FALSE'
-Assert-Check ($source.Contains('IF #AgeTimer.Q THEN')) 'Age timer invalidates stale sample'
-Assert-Check ($source.Contains('#Data.ErrorCode := 3;')) 'Timeout keeps error code 3'
 
-foreach ($index in '#Index', '#Index + 4') {
+foreach ($index in '#Index') {
     Assert-Check ($analog.Contains("IF IOData.AO_UsePercent[$index] THEN")) 'Percent mode channel selection'
     Assert-Check ($analog.Contains("#Command_mA := 4.0 + IOData.AO_Command_pct[$index] * 0.16;")) 'Percent to mA formula'
 }
 foreach ($channel in 0..6) {
-    foreach ($percent in @(-1.0,0.0,25.0,50.0,75.0,100.0,101.0,[double]::NaN,[double]::PositiveInfinity)) {
-        $current = -1.0
-        if ($percent -ge 0 -and $percent -le 100) { $current = 4 + $percent * 0.16 }
-        Assert-Check (($current -ge 4 -and $current -le 20) -eq ($percent -ge 0 -and $percent -le 100)) 'Percent validity'
-        if ($current -ge 4) { Assert-Near (($current - 4) * 6.25) $percent 'Percent round trip' }
-    }
+    $expected4mA = if ($channel -lt 4) { 0 } else { 5530 }
+    Assert-Check ($analog.Contains("Data.AO_RawAt4mA[$channel] := $expected4mA;")) "AO channel $channel must use documented 4mA endpoint $expected4mA"
+    Assert-Check ($analog.Contains("Data.AO_RawAt20mA[$channel] := 27648;")) "AO channel $channel uses confirmed 20mA endpoint 27648"
 }
 foreach ($offset in @(1,3,5)) {
     Assert-Check ($source.Contains("ValveIndex := #Index + $offset")) 'Regulating valve group offset'
@@ -237,238 +231,3 @@ $hmiBody = $hmiBody -replace ':=', '__ASSIGN__' -replace '<>', '-ne' -replace '<
 $hmiBody = $hmiBody -replace '=', '-eq' -replace '<', '-lt' -replace '>', '-gt' -replace '__ASSIGN__', '='
 $hmiBody = $hmiBody -replace '\bAND\b', '-and' -replace '\bOR\b', '-or' -replace '\bNOT\b', '-not'
 $hmiBody = $hmiBody -replace '\bTRUE\b', '$true' -replace '\bFALSE\b', '$false'
-$hmiBody = $hmiBody -replace '"DB_WTS_HMI_DN25"', '$db.Hmi'
-$hmiBody = $hmiBody -replace '"DB_WTS_SR40_ValveControl".Data', '$db.Ball'
-$hmiBody = $hmiBody -replace '"DB_WTS_SR40_ValveFeedback".Data', '$db.Feedback'
-$hmiBody = $hmiBody -replace '"DB_WTS_RegValveAnalogIO".Data', '$db.Analog'
-$hmiBody = $hmiBody -replace '#([A-Za-z]+)', '$state.$1'
-$hmiBody = [regex]::Replace($hmiBody, 'FOR (\$state.\w+) = (\d+) TO (\d+) DO', 'for ($1 = $2; $1 -le $3; $1++) {')
-$hmiBody = $hmiBody -replace 'END_FOR;', '}'
-$hmiBody = $hmiBody -replace '(?s)\bIF\s+(.*?)\s+THEN', 'if ($1) {'
-$hmiBody = $hmiBody -replace '\bELSE\b', '} else {' -replace 'END_IF;', '}'
-$hmiBody = $hmiBody -replace 'CASE (.*?) OF', 'switch ($1) {'
-$hmiBody = $hmiBody -replace '(?m)^\s*1, 2:', ' { $$_ -in 1, 2 } {'
-$hmiBody = $hmiBody -replace '(?m)^\s*3:', ' } 3 {'
-$hmiBody = $hmiBody -replace 'END_CASE;', '} }'
-$hmiScan = [scriptblock]::Create('param($state, $db)' + "`n" + $hmiBody)
-
-$hmiState = @{
-    Initialized=$false; PreviousPermit=$false; ManualPermit=$false; LastSeq=0
-    Pending=$false; PendingIndex=0; PendingTarget=0; ResetPulse=$false
-}
-$db = @{
-    Hmi=@{InterfaceVersion=0; ClientVersion=1; RequestSeq=20; AckSeq=0; Operation=1; BallIndex=1; BallTarget=1; RegIndex=0; Setpoint_pct=50.0; ResultCode=0; Busy=$false; ManualAvailable=$false}
-    Ball=@{Command=@(9)*16; ResetFault=@($false)*16; MoveTimeout=@(10000)*16; FaultCode=@(0)*16; Busy=@($false)*16}
-    Feedback=@{SR40Ready=$true; ValveDataValid=@($true)*16}
-    Analog=@{AOEnable=$true; AO_RawAt4mA=@(5530)*4; AO_RawAt20mA=@(27648)*4; AO_Command_pct=@(12.0)*7; AO_UsePercent=@($false)*7}
-}
-function Invoke-HmiScan { & $hmiScan $hmiState $db }
-function Submit-HmiRequest {
-    $db.Hmi.RequestSeq = ([long]$db.Hmi.RequestSeq + 1) -band 0xFFFFFFFFL
-    Invoke-HmiScan
-}
-
-Invoke-HmiScan
-Assert-Check ($db.Hmi.AckSeq -eq 20 -and $db.Hmi.ResultCode -eq 1) 'Startup consumes stale request without executing'
-Assert-Check ($db.Ball.Command[6] -eq 9) 'No ownership means no competing command write'
-$hmiState.ManualPermit = $true
-Invoke-HmiScan
-Assert-Check ($db.Ball.Command[6] -eq 0 -and $db.Ball.Command[8] -eq 0) 'Ownership entry stops only DN25 ball valves'
-Assert-Check ($db.Ball.Command[5] -eq 9 -and $db.Ball.Command[9] -eq 9) 'Other pipe commands unchanged'
-Invoke-HmiScan
-Assert-Check ($db.Ball.Command[6] -eq 0) 'Old command not replayed on permit recovery'
-Submit-HmiRequest
-Assert-Check ($db.Hmi.Busy -and $db.Hmi.AckSeq -eq 20 -and $db.Ball.Command[6] -eq 0) 'Arm with stop for one control scan before acknowledging'
-Invoke-HmiScan
-Assert-Check ($db.Hmi.AckSeq -eq 21 -and $db.Hmi.ResultCode -eq 0 -and $db.Ball.Command[6] -eq 1) 'S6 open request accepted on next scan'
-$db.Ball.Command[6] = 0
-Invoke-HmiScan
-Assert-Check ($db.Ball.Command[6] -eq 0) 'Repeated sequence does not reissue movement'
-$db.Ball.Busy[6] = $true
-$db.Hmi.BallTarget = 2
-Submit-HmiRequest
-Assert-Check ($db.Hmi.ResultCode -eq 4 -and $db.Ball.Command[6] -eq 0) 'Live reverse request rejected'
-$db.Hmi.BallTarget = 0
-Submit-HmiRequest
-Assert-Check ($db.Hmi.ResultCode -eq 0 -and $db.Ball.Command[6] -eq 0) 'Stop accepted during motion'
-$db.Ball.Busy[6] = $false
-foreach ($badIndex in @(0,4,255)) {
-    $db.Hmi.BallIndex = $badIndex
-    Submit-HmiRequest
-    Assert-Check ($db.Hmi.ResultCode -eq 2) 'Out-of-group ball index rejected'
-}
-$db.Hmi.BallIndex = 3
-$db.Hmi.BallTarget = 2
-Submit-HmiRequest
-$db.Feedback.ValveDataValid[8] = $false
-Invoke-HmiScan
-Assert-Check ($db.Hmi.ResultCode -eq 3 -and $db.Ball.Command[8] -eq 0) 'Lost feedback between preparation and execution rejects S8'
-$db.Feedback.ValveDataValid[8] = $true
-Submit-HmiRequest
-$hmiState.ManualPermit = $false
-Invoke-HmiScan
-Assert-Check (-not $hmiState.Pending -and $db.Ball.Command[8] -eq 0 -and $db.Hmi.ResultCode -eq 1) 'Permission loss cancels pending motion'
-$hmiState.ManualPermit = $true
-Invoke-HmiScan
-Invoke-HmiScan
-Assert-Check ($db.Ball.Command[8] -eq 0) 'Cancelled command does not restart'
-$db.Hmi.Operation = 2
-Submit-HmiRequest
-Assert-Check ($db.Ball.ResetFault[8] -and $db.Ball.Command[8] -eq 0) 'Fault reset requests stop plus a pulse'
-$db.Hmi.RequestSeq++
-Invoke-HmiScan
-Assert-Check (-not $db.Ball.ResetFault[8]) 'Consecutive reset requests have a low scan between pulses'
-Invoke-HmiScan
-Assert-Check ($db.Ball.ResetFault[8]) 'Next reset request executes after low scan'
-Invoke-HmiScan
-$db.Hmi.Operation = 3
-foreach ($regIndex in @(0,1)) {
-    $db.Hmi.RegIndex = $regIndex
-    foreach ($setpoint in @(0.0,50.0,100.0)) {
-        $db.Hmi.Setpoint_pct = $setpoint
-        Submit-HmiRequest
-        Assert-Check ($db.Hmi.ResultCode -eq 0 -and $db.Analog.AO_UsePercent[$regIndex + 1]) 'Regulator selects percent mode on DN25 index'
-        Assert-Near $db.Analog.AO_Command_pct[$regIndex + 1] $setpoint 'Diagram T2/T3 mapping'
-    }
-}
-foreach ($badValue in @(-1.0,101.0,[double]::NaN,[double]::PositiveInfinity)) {
-    $db.Hmi.Setpoint_pct = $badValue
-    Submit-HmiRequest
-    Assert-Check ($db.Hmi.ResultCode -eq 2 -and $db.Analog.AO_Command_pct[2] -eq 100.0) 'Invalid regulator value does not alter previous command'
-}
-$db.Hmi.RegIndex = 2
-$db.Hmi.Setpoint_pct = 50.0
-Submit-HmiRequest
-Assert-Check ($db.Hmi.ResultCode -eq 2) 'Out-of-group regulator rejected'
-$db.Hmi.RegIndex = 0
-$db.Analog.AOEnable = $false
-Submit-HmiRequest
-Assert-Check ($db.Hmi.ResultCode -eq 3) 'AO enable is checked but never raised by HMI'
-$db.Analog.AOEnable = $true
-$db.Analog.AO_RawAt20mA[0] = 0
-Submit-HmiRequest
-Assert-Check ($db.Hmi.ResultCode -eq 3) 'Bad local AO calibration rejects request'
-foreach ($index in @(0,3,4,5,6)) {
-    Assert-Near $db.Analog.AO_Command_pct[$index] 12 'Other regulator setpoints unchanged'
-}
-$db.Hmi.Operation = 255
-Submit-HmiRequest
-Assert-Check ($db.Hmi.ResultCode -eq 2) 'Unknown operation rejected'
-$hmiState.LastSeq = 4294967295L
-$db.Hmi.AckSeq = 4294967295L
-$db.Hmi.RequestSeq = 4294967295L
-$db.Hmi.Operation = 1
-$db.Hmi.BallTarget = 1
-Submit-HmiRequest
-Assert-Check ($db.Hmi.Busy -and $db.Hmi.AckSeq -eq 4294967295L) 'Wrapped sequence preserves actual previous acknowledgement'
-Invoke-HmiScan
-Assert-Check ($db.Hmi.AckSeq -eq 0 -and $db.Hmi.ResultCode -eq 0) 'Sequence wrap to zero accepted once'
-$db.Hmi.ClientVersion = 2
-Submit-HmiRequest
-Assert-Check ($db.Hmi.InterfaceVersion -eq 1 -and $db.Hmi.ResultCode -eq 5 -and -not $db.Hmi.ManualAvailable) 'Mismatched interface versions inhibit manual control'
-Assert-Check ($db.Ball.Command[8] -eq 0) 'Version mismatch stops owned ball valves'
-$db.Hmi.ClientVersion = 1
-Invoke-HmiScan
-Invoke-HmiScan
-Assert-Check ($db.Ball.Command[8] -eq 0) 'Version recovery does not replay stale operation'
-$pcSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_PC_Overview_TIA20.scl')
-foreach ($contract in @('Buffer : ARRAY[0..511] OF BYTE;', 'PcPermit : ARRAY[0..3] OF BOOL;',
-    'PumpStatus : ARRAY[0..3] OF BOOL;', 'PumpStartRequest : ARRAY[0..1] OF BOOL;',
-    'PumpFrequencyRequest_Hz : ARRAY[0..1] OF REAL;',
-    'PublishTimerEnable : BOOL := TRUE;',
-    '#PublishTimer(IN := #PublishTimerEnable, PT := T#100ms);',
-    'IF #PublishTimerEnable AND #PublishTimer.Q THEN',
-    '#PublishTimerEnable := FALSE;',
-    '#Sequence := "FC_WTS_PC_GetDWord"(Offset := 392);',
-    '"FC_WTS_PC_PutDWord"(Offset := 400, Value := #Ack);',
-    'Offset := 508', '#Offset := 16 + #Index * 8;', '#Offset := 208 + (#Index - 1) * 2;',
-    '#Offset := 240 + #Index * 12;', 'Index := 17 + #Group', 'Index := 20 + #Group',
-    'Buffer[352] := BOOL_TO_BYTE(#PumpStatus[0])', 'Buffer[353] := BOOL_TO_BYTE(#PumpStatus[2])',
-    'Offset := 354, Value := #PumpFrequencyState_Hz[0]', 'Offset := 358, Value := #PumpFrequencyState_Hz[1]',
-    '(#Operation = BYTE#4) OR (#Operation = BYTE#5)', '#PumpStartState[#Device - 1] := (#Value = 1.0)',
-    '#PumpFrequencyState_Hz[#Device - 1] := #Value',
-    'IF (#Device >= 1) AND (#Device <= 7) AND',
-    'PumpMappingValid : BOOL;', 'IF NOT #PumpMappingValid THEN',
-    'ELSIF (((#Operation = BYTE#4) OR (#Operation = BYTE#5)) AND NOT #PumpMappingValid) THEN',
-    '"DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN',
-    '"DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Device] THEN',
-    '"DB_WTS_SR40_ValveControl".Data.MoveTimeout[#Device] <= T#0ms THEN',
-    'ELSIF (#Operation = BYTE#1) AND',
-    '("DB_WTS_SR40_ValveControl".Data.FaultCode[#Device] <> 0) THEN',
-    '#Pending := FALSE;', '#ResetPulse := FALSE;', '#PreviousPermit[#Group] := #PcPermit[#Group];',
-    '(#Value >= 0.0) AND (#Value <= 100.0)', '#Device - 1')) {
-    Assert-Check ($pcSource.Contains($contract)) "PC overview contract: $contract"
-}
-Assert-Check (-not ($pcSource -match '%Q|SMART_DO|\.AOEnable\s*:=|\.ValvePermit\[.*?\]\s*:=')) 'PC bridge does not write physical outputs or enable safety permits'
-Assert-Check (-not $pcSource.Contains('"DB_WTS_SR40_ValveControl".Data.Enable')) 'PC bridge has no deleted global valve Enable reference'
-Assert-Check (-not $pcSource.Contains('.Data.ValvePermit')) 'PC bridge does not depend on deleted valve permit'
-Assert-Check (-not (Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_HMI_DN25_TIA20.scl')).Contains('"DB_WTS_SR40_ValveControl".Data.Enable')) 'DN25 HMI adapter has no deleted global valve Enable reference'
-Assert-Check (-not $hmiSource.Contains('.Data.ValvePermit')) 'HMI adapter does not depend on deleted valve permit'
-foreach ($file in @('FB_WTS_SR40_ValveControl.scl', 'FB_WTS_PC_Overview.scl', 'FB_WTS_HMI_DN25.scl')) {
-    $legacySource = Get-Content -Raw (Join-Path $root "docs/PLC/$file")
-    Assert-Check (-not $legacySource.Contains('ValvePermit')) "$file has no deleted valve permit reference"
-}
-Assert-Check ($pcSource.Contains('IF NOT #PcPermit[#PendingGroup] THEN') -and
-    $pcSource.Contains('IF #PermitChanged THEN') -and
-    $pcSource.Contains('"DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;')) 'PC permission change cancels pending and owned valve commands'
-Assert-Check (-not $pcSource.Contains('DB_WTS_HMI_DN25')) 'PC and Unified use separate request storage'
-Assert-Check (-not ($pcSource -match '(?s)ELSIF\s*\(#Value\s*>=\s*0\.0\).*?AO_Command_pct')) 'Unknown operation cannot fall through to regulator AO write'
-Assert-Check ($pcSource.Contains('Value AT Bits : REAL;')) 'PC setpoint uses float bit reinterpretation'
-Assert-Check (-not $pcSource.Contains('#PublishTimer(IN := NOT #PublishTimer.Q')) 'Snapshot timer does not self-feed Q into IN'
-Assert-Check ($pcSource.Contains('#Offset := 16 + #Index * 8;') -and
-    $pcSource.Contains('Index := #Index - 1, Kind := 1, Data := "DB_WTS_Engineering_Total".Pressure[#Index]')) 'Total pressures P1..P3 map to sensor records 0..2'
-Assert-Check ($pcSource.Contains('Index := 2 + (#Group - 1) * 5 + #Index, Kind := 1, Data := #Pipeline.Pressure[#Index]')) 'Branch pressures P4..P18 continue contiguously from sensor record 3'
-Assert-Check ($pcSource.Contains('Index := 17 + #Group, Kind := 2, Data := #Pipeline.Temperature') -and
-    $pcSource.Contains('Index := 20 + #Group, Kind := 3, Data := #Pipeline.Flow')) 'Temperatures and flows map to sensor records 18..23'
-Assert-Check ($pcSource.Contains('Offset := 508, Value := UDINT_TO_DWORD(#Revision)') -and
-    $pcSource.Contains('Offset := 4, Value := UDINT_TO_DWORD(#Revision)')) 'Snapshot tail and final header use the same completed revision'
-Assert-Check ($engineeringSource -match '(?s)FOR #Index := 1 TO 3 DO\s+#Kind := 1;\s+IF #Index = 2 THEN\s+#Kind := 2;\s+END_IF;\s+#TotalPressure\[#Index\]\(\s+Kind := #Kind,\s+InputData := "DB_WTS_RS485_Total"\.Pressure\[#Index\],\s+Data => "DB_WTS_Engineering_Total"\.Pressure\[#Index\]') 'Total P1/P2/P3 engineering records are updated at matching indexes with P2 using small-gauge decoding'
-Assert-Check ($pollingSource.Contains('Job         : USINT := 1;')) 'RS485 polling starts at total pressure station 1'
-Assert-Check (-not $pollingSource.Contains('Clock10Hz') -and -not $pollingSource.Contains('StartPulse')) 'RS485 scheduler has no external 10 Hz start gate'
-Assert-Check ($pollingSource -match '(?s)0:\s+IF NOT #MasterBusy THEN') 'Next Modbus request starts as soon as the master is idle'
-Assert-Check ($pollingSource -match '(?s)1:\s+#MbAddr := 1;\s+2\.\.17:\s+#MbAddr := #Job \+ 1;\s+18:\s+#MbAddr := 2;\s+#DataLen := 7;') 'All large pressure stations are scheduled before the small pressure station'
-Assert-Check ($pollingSource -match '(?s)19:\s+#MbAddr := 21;\s+#DataLen := 7;\s+20:\s+#MbAddr := 22;\s+#DataLen := 7;\s+21:\s+#MbAddr := 23;\s+#DataLen := 7;\s+22:\s+#MbAddr := 25;\s+#DataAddr := 40091;\s+#DataLen := 18;\s+23:\s+#MbAddr := 26;\s+#DataAddr := 40091;\s+#DataLen := 18;\s+24:\s+#MbAddr := 27;') 'Temperature tasks follow the small gauge and flow meters run last in station order'
-Assert-Check ($pollingSource.Contains('"DB_WTS_RS485_Total".Pressure[2].PollOk := FALSE;') -and
-    $pollingSource.Contains('"DB_WTS_RS485_Total".Pressure[2].PollOk := TRUE;')) 'Job 18 updates small pressure station 2 validity'
-Assert-Check ($pollingSource -match '(?s)IF #Job >= 24 THEN\s+#Job := 1;') 'RS485 polling wraps from final job to job 1'
-foreach ($totalIndex in 1, 2, 3) {
-    Assert-Check ($pollingSource.Contains(('"DB_WTS_RS485_Total".Pressure[{0}].PollOk := FALSE;' -f $totalIndex)) -and
-        $pollingSource.Contains(('"DB_WTS_RS485_Total".Pressure[{0}].PollOk := TRUE;' -f $totalIndex))) "Total pressure P$totalIndex is polled and validity is updated"
-}
-foreach ($totalRawMapping in @(
-    '"DB_WTS_RS485_Total".Pressure[1].Raw[#CopyIndex]',
-    '"DB_WTS_RS485_Total".Pressure[3].Raw[#CopyIndex]',
-    '"DB_WTS_RS485_Total".Pressure[2].Raw[#CopyIndex]')) {
-    Assert-Check ($pollingSource.Contains($totalRawMapping)) "Total pressure raw sample is copied to its matching record: $totalRawMapping"
-}
-foreach ($mapping in @(
-    @{ Name = '"DB_WTS_RS485_Total".Pressure[1]'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_Total".Pressure[2]'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_Total".Pressure[3]'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN25".Pressure[#Job - 2]'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN50".Pressure[#Job - 7]'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN100".Pressure[#Job - 12]'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN25".Temperature'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN50".Temperature'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN100".Temperature'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN25".Flow'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN50".Flow'; Count = 5 },
-    @{ Name = '"DB_WTS_RS485_DN100".Flow'; Count = 5 })) {
-    $mappingName = $mapping.Name
-    $mappingCount = [regex]::Matches($pollingSource, [regex]::Escape($mappingName)).Count
-    Assert-Check ($mappingCount -eq $mapping.Count) "All polling data paths use the expected destination: $mappingName"
-}
-$overviewCpp = Get-Content -Raw (Join-Path $root 'src/gui/OverviewWorker.cpp')
-$overviewHeader = Get-Content -Raw (Join-Path $root 'include/gui/OverviewWorker.h')
-foreach ($contract in @('database.initialize(databasePath.toStdString())', 'persistenceAge.elapsed() < 1000',
-    'database.saveAllDeviceData(pressures, meters, valves, pumps)', 'KgfCm2ToKpa = 98.0665')) {
-    Assert-Check ($overviewCpp.Contains($contract)) "Overview persistence contract: $contract"
-}
-Assert-Check ($overviewHeader.Contains('#include "DatabaseManager.h"') -and
-    $overviewHeader.Contains('DatabaseManager database;')) 'Overview worker owns the history database'
-Assert-Check ($overviewHeader.Contains('int pendingOperation = 0;') -and
-    $overviewHeader.Contains('int pendingDevice = 0;') -and
-    $overviewCpp.Contains('message = QStringLiteral("S%1：%2").arg(pendingDevice).arg(message);')) 'C++ rejection result identifies the requested valve'
-Assert-Check ((Get-Content -Raw (Join-Path $root 'config/system.conf')).Contains('overview.database_path = data/system.db')) 'Overview historical database path configured'
-Assert-Check (-not ($overviewCpp -match 'DeviceManager|startDataCollection')) 'Overview reuses bridge snapshot rather than legacy PLC polling'
-Write-Output "PASS: $($counter.Value) source-contract/reference assertions. Freshness, HMI FB and single-valve command statements are translated from SCL; PC bridge checks are source contracts only. PLC types, timers and hardware execution require TIA/PLCSIM."

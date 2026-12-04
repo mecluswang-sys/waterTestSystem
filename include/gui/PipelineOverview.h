@@ -3,6 +3,7 @@
 
 #include <QWidget>
 #include <memory>
+#include <string>
 
 namespace WaterTest
 {
@@ -14,6 +15,7 @@ namespace WaterTest
         ~PipelineOverview() override;
 #ifdef WATERTEST_OVERVIEW_TEST
         void testUpdateImage(const QByteArray &data, bool ready);
+        QString testSensorDisplay(const std::string &key) const;
 #endif
 
     private:

@@ -134,7 +134,24 @@ namespace WaterTest
                 return -1;
             return number;
         }
+        if (kind == OverviewKind::Bench)
+            return number == 25 ? 1 : number == 50 ? 2
+                                  : number == 100  ? 3
+                                                   : -1;
         return -1;
+    }
+
+    inline int overviewBenchStatusOffset(int number)
+    {
+        return number == 25 ? 367 : number == 50 ? 369
+                                : number == 100  ? 370
+                                                 : -1;
+    }
+
+    inline bool overviewBenchInterfaceAvailable(const unsigned char *raw, int number)
+    {
+        return number == 25 ? raw[366] == 0xD1
+                            : (number == 50 || number == 100) && raw[368] == 0xD2;
     }
 
     struct OverviewDevice
@@ -220,6 +237,10 @@ namespace WaterTest
             return device >= 1 && device <= 2 && value >= 0.0 && value <= 50.0;
         if (operation == 6)
             return device >= 1 && device <= 3 && (value == 0.0 || value == 1.0);
+        if (operation == 7)
+            return (device == 25 || device == 50 || device == 100) && (value == 0.0 || value == 1.0);
+        if (operation == 8)
+            return device == 2 && value >= 0.5 && value <= 25.0;
         return false;
     }
 

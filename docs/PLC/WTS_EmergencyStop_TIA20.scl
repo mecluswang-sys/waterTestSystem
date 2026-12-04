@@ -1,0 +1,21 @@
+DATA_BLOCK "DB_WTS_EmergencyStop"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      ChainHealthy : BOOL;
+      StopLatched : BOOL := TRUE;
+      PumpPermit : BOOL;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_EmergencyStop" : VOID
+VERSION : 0.1
+   VAR_INPUT
+      ChainHealthy : BOOL;
+   END_VAR
+BEGIN
+   "DB_WTS_EmergencyStop".ChainHealthy := #ChainHealthy;
+   "DB_WTS_EmergencyStop".StopLatched := NOT #ChainHealthy;
+   "DB_WTS_EmergencyStop".PumpPermit := #ChainHealthy;
+END_FUNCTION

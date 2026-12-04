@@ -1,10 +1,17 @@
+﻿"FC_WTS_EmergencyStop"(ChainHealthy := %I0.2);
+
+// ============================================================================
+// RS485 轮询及 DAM99 写入调度
+// 必须先调用轮询 FB，再调用 MB_MASTER；同一串口只能由一个调度器访问。
+// AO 写请求由变频器控制 FB 产生，本块负责串行提交并回写 Accepted/Done/Error。
+// ============================================================================
 "FB_WTS_RS485_GroupPolling_DB"(
                                MasterBusy := "MB_MASTER_DB".BUSY,
                                MasterDone := "MB_MASTER_DB".DONE,
                                MasterError := "MB_MASTER_DB".ERROR,
                                MasterStatus := "MB_MASTER_DB".STATUS,
                                AOWriteRequest := "DB_WTS_VFD_ManualAO".Data.AOWriteRequest,
-                               AOWritePermit := "DB_WTS_VFD_ManualAO".Data.AOWritePermit,
+                               AOWritePermit := "DB_WTS_VFD_ManualAO".Data.AOWritePermit AND "DB_WTS_EmergencyStop".PumpPermit,
                                AOWriteAddress := "DB_WTS_VFD_ManualAO".Data.AOWriteAddress,
                                AOWriteStart := "DB_WTS_VFD_ManualAO".Data.AOWriteStart,
                                AOWriteLength := "DB_WTS_VFD_ManualAO".Data.AOWriteLength,
@@ -32,6 +39,10 @@
                DATA_LEN := #MB_DataLen,
                DATA_PTR := "DB_WTS_RS485_Scratch".RxWords);
 
+// ============================================================================
+// 本地调压阀 AI 采集、AO 百分比换算及输出更新
+// 先采集 AI，再按各路给定和标定的有效性更新 AO。无效通道不写输出映像。
+// ============================================================================
 "DB_WTS_RegValveAnalogIO".Data.AI_RawIn[0] := "AI_Raw_0";
 "DB_WTS_RegValveAnalogIO".Data.AI_RawIn[1] := "AI_Raw_1";
 "DB_WTS_RegValveAnalogIO".Data.AI_RawIn[2] := "AI_Raw_2";
@@ -41,30 +52,42 @@
 "DB_WTS_RegValveAnalogIO".Data.AI_RawIn[6] := "AI_Raw_6";
 
 "FB_WTS_RegValveAnalogIO_DB"(
-                             IOData := "DB_WTS_RegValveAnalogIO".Data,
-                             AO_UpdatePermit => #AO_UpdatePermit);
+                             IOData := "DB_WTS_RegValveAnalogIO".Data);
 
-IF "DB_WTS_RegValveAnalogIO".Data.Local_AO_UpdatePermit THEN
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[0] THEN
     "AO_Raw_0" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[0];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[1] THEN
     "AO_Raw_1" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[1];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[2] THEN
     "AO_Raw_2" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[2];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[3] THEN
     "AO_Raw_3" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[3];
 END_IF;
 
-IF "DB_WTS_RegValveAnalogIO".Data.SR40_AO_UpdatePermit THEN
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[4] THEN
     "AO_0" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[4];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[5] THEN
     "AO_1" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[5];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[6] THEN
     "AO_2" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[6];
-    "AO_3" := 0;
 END_IF;
 
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[0] := "SMART_DI_0";   //球阀 S1~S4
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[1] := "SMART_DI_1";   //球阀 S5~S8
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[2] := "SMART_DI_2";   //球阀 S9~S12
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[3] := "SMART_DI_5";   //球阀 S13~S15
-//"DB_WTS_SR40_ValveFeedback".DigitalStatus[4] := "SMART_DI_6";
-//"DB_WTS_SR40_ValveFeedback".DigitalStatus[5] := "SMART_DI_5";
-//"DB_WTS_SR40_ValveFeedback".DigitalStatus[6] := "SMART_DI_6";
+// ============================================================================
+// SR40 球阀反馈输入
+// 这里仅复制 SR40 过程映像，不直接修改阀门物理输出。
+// ============================================================================
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[0] := "SMART_DI_0";   // 球阀 S1~S4
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[1] := "SMART_DI_1";   // 球阀 S5~S8
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[2] := "SMART_DI_2";   // 球阀 S9~S12
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[3] := "SMART_DI_5";   // 球阀 S13~S15
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[4] := "SMART_DI_6";
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[5] := "SMART_DI_5";
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[6] := "SMART_DI_6";
 
 "FB_WTS_SR40_ValveFeedback_DB"(
                                DeviceHealthy := TRUE,
@@ -75,47 +98,128 @@ END_IF;
                                ValveState => "DB_WTS_SR40_ValveFeedback".Data.ValveState,
                                ValveDataValid => "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid);
 
+// 在这里调用 HMI 实例 DB
+"FB_WTS_HMI_DN25_DB"();
+
+// DN50 HMI 命令块；命令映射为 S9~S11、两路调压阀、DN50 夹装台和 A2。
+"FB_WTS_HMI_DN50_DB"();
+
+// 根据反馈、命令、动作超时和故障状态计算球阀数字输出。
 "FB_WTS_SR40_ValveControl_DB"(
                               Feedback := "DB_WTS_SR40_ValveFeedback".Data,
                               IOData := "DB_WTS_SR40_ValveControl".Data);
 
-"SMART_DO_0" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[0];
-"SMART_DO_1" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[1];
-"SMART_DO_2" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[2];
+"SMART_DO_0" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[0]; // S1~S4 开/关线圈，bit0~bit7
+"SMART_DO_1" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[1]; // S5~S8 开/关线圈，bit0~bit7
+"SMART_DO_2" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[2]; // S9~S12 开/关线圈，bit0~bit7
 
+// SMART_DO_3 对应 SR40 Q13：
+// bit0~bit3 = 不可用/损坏位；bit4 = S13 开，bit5 = S13 关；
+// bit6 = S14 开，bit7 = S14 关。
+// SMART_DO_4 对应 SR40 Q16：
+// bit0 = S15 开，bit1 = S15 关；bit2 = A1 气路阀；bit3 = A2 气路阀；bit4 = A3 气路阀。
+// A1/Q16.2 为 DN25，A2/Q16.3 为 DN50，A3/Q16.4 为 DN100；通电由 AirCommand[1..3] 控制。
 "SMART_DO_3" := ("SMART_DO_3" AND BYTE#16#0F) OR
 ("DB_WTS_SR40_ValveControl".Data.DigitalCommand[3] AND BYTE#16#F0);
 
-"SMART_DO_4" := ("SMART_DO_4" AND BYTE#16#FC) OR
-("DB_WTS_SR40_ValveControl".Data.DigitalCommand[4] AND BYTE#16#03);
+"SMART_DO_4" := ("SMART_DO_4" AND BYTE#16#E0) OR
+("DB_WTS_SR40_ValveControl".Data.DigitalCommand[4] AND BYTE#16#1F);
 
 "FB_WTS_EngineeringData_DB"();
 
+// PC 总览控制权限。现场投运前必须由实际控制权逻辑驱动，禁止无条件授权四个分区。
 #PcPermit[0] := TRUE;
 #PcPermit[1] := TRUE;
 #PcPermit[2] := TRUE;
 #PcPermit[3] := TRUE;
 
-#PumpStatus[0] := %I0.0;
-#PumpStatus[1] := %I0.1;
+// 泵运行反馈：0=小泵 I0.0，1=大泵 I0.1。
+#PumpStatus[0] := "I0_0";
+#PumpStatus[1] := "I0_1";
 
+// PC 总览桥接；T1 保持状态与旧频率锁定字段分开上传。
 "FB_WTS_PC_Overview_DB"(
                         PcPermit := #PcPermit,
+                        DN25StoppedValve := "FB_WTS_HMI_DN25_DB".StoppedValve,
+                        DN50StoppedValve := "FB_WTS_HMI_DN50_DB".StoppedValve,
                         PumpStatus := #PumpStatus,
                         PumpMappingValid := TRUE,
+                        PumpInhibit := NOT "DB_WTS_EmergencyStop".PumpPermit,
+                        LargePumpPIDLocked := FALSE,
+                        T1PIDHolding := "DB_WTS_T1_PressurePID".Data.Active AND "DB_WTS_T1_PressurePID".Data.OutputValid AND "DB_WTS_T1_PressurePID".Data.Locked,
+                        LargePumpPIDActive := "DB_WTS_T1_PressurePID".Data.Active,
+                        LargePumpLockedFrequency_Hz := 0.0,
                         PumpStartRequest => #PumpStartRequest,
                         PumpFrequencyRequest_Hz => #PumpFrequencyRequest_Hz,
-                        PumpFrequencyApplyRequest => #PumpFrequencyApplyRequest);
+                        PumpFrequencyApplyRequest => #PumpFrequencyApplyRequest,
+                        PumpAutoRequest => #PumpAutoRequest,
+                        PumpTargetPressure_kgf_cm2 => #PumpTargetPressure_kgf_cm2);
 
-"DB_WTS_VFD_ManualAO".Data.CommissioningEnable := TRUE;
+IF "DB_WTS_DN25_Bench".OutputCommand THEN
+    "SMART_DO_5" := "SMART_DO_5" OR BYTE#16#10; // DN25 夹装台通电：SMART_DO_5 bit4 -> SR40 Q17.4
+ELSE
+    "SMART_DO_5" := "SMART_DO_5" AND BYTE#16#EF; // DN25 夹装台断电：清 bit4
+END_IF;
+IF "DB_WTS_DN25_Bench".OutputCommandDN50 THEN
+    "SMART_DO_5" := "SMART_DO_5" OR BYTE#16#20; // DN50 夹装台通电：SMART_DO_5 bit5 -> SR40 Q17.5
+ELSE
+    "SMART_DO_5" := "SMART_DO_5" AND BYTE#16#DF; // DN50 夹装台断电：清 bit5
+END_IF;
+IF "DB_WTS_DN25_Bench".OutputCommandDN100 THEN
+    "SMART_DO_5" := "SMART_DO_5" OR BYTE#16#40; // DN100 夹装台通电：SMART_DO_5 bit6 -> SR40 Q17.6
+ELSE
+    "SMART_DO_5" := "SMART_DO_5" AND BYTE#16#BF; // DN100 夹装台断电：清 bit6
+END_IF;
 
+// 变频器控制总使能；现场未完成联调时必须保持 FALSE。
+"DB_WTS_VFD_ManualAO".Data.CommissioningEnable := "DB_WTS_EmergencyStop".PumpPermit;
+
+// 选择新鲜的 P3/P2 压力及其样本序号；序号用于验证稳定时间内压力表确实发生过更新。
+"FB_WTS_PIDCompact_DryRun_DB"(
+                              P3_Valid := "DB_WTS_Engineering_Total".Pressure[3].Valid,
+                              P3_kgf_cm2 := "DB_WTS_Engineering_Total".Pressure[3].Pressure_kgf_cm2,
+                              P3_SampleCount := "DB_WTS_RS485_SampleSequence".TotalPressure[3],
+                              P3_SampleValid := "DB_WTS_RS485_Total".Pressure[3].PollOk,
+                              P2_Valid := "DB_WTS_Engineering_Total".Pressure[2].Valid,
+                              P2_kgf_cm2 := "DB_WTS_Engineering_Total".Pressure[2].Pressure_kgf_cm2,
+                              P2_SampleCount := "DB_WTS_RS485_SampleSequence".TotalPressure[2],
+                              P2_SampleValid := "DB_WTS_RS485_Total".Pressure[2].PollOk,
+                              SelectedSensor => "DB_WTS_PIDCompact_Offline".SelectedSensor,
+                              SelectedPressure_kgf_cm2 => "DB_WTS_PIDCompact_Offline".PressureInput,
+                              SelectedSampleCount => "DB_WTS_PIDCompact_Offline".SelectedSampleCount,
+                              PIDInputValid => "DB_WTS_PIDCompact_Offline".PressureInputValid);
+//
+// T1 压力 PID：根据 P3/P2 有效压力调节总路 T1 的 AO_Command_pct[0]。
+// 大泵频率只由压力-频率映射表或手动频率请求给定，不再进入此 PID。
+"FB_WTS_T1_PressurePID_DB"(
+                            Enable := #PumpAutoRequest AND "DB_WTS_EmergencyStop".PumpPermit,
+                            Target_kgf_cm2 := #PumpTargetPressure_kgf_cm2,
+                            Pressure_kgf_cm2 := "DB_WTS_PIDCompact_Offline".PressureInput,
+                            PressureValid := "DB_WTS_PIDCompact_Offline".PressureInputValid,
+                            PressureSampleCount := "DB_WTS_PIDCompact_Offline".SelectedSampleCount,
+                            PressureSensor := "DB_WTS_PIDCompact_Offline".SelectedSensor,
+                            Position_pct := "DB_WTS_Engineering_Total".RegValve.Position_pct,
+                            PositionValid := "DB_WTS_Engineering_Total".RegValve.PositionValid,
+                            Data := "DB_WTS_T1_PressurePID".Data);
+
+IF "DB_WTS_T1_PressurePID".Data.Active AND
+   "DB_WTS_T1_PressurePID".Data.OutputValid THEN
+   "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[0] :=
+       "DB_WTS_T1_PressurePID".Data.Output_pct;
+   "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[0] := TRUE;
+END_IF;
+
+// 大泵启停与 AO 频率写入解耦：RUN 不等待 AOWriteDone。
 "FB_WTS_VFD_ManualAO_DB"(RemoteIOReady := TRUE,
-                         PCControlEnable := TRUE,
-                         PCFrequency_Hz := #PumpFrequencyRequest_Hz,
-                         PCApplyRequest := #PumpFrequencyApplyRequest,
-                         PCRunRequest := #PumpStartRequest,
-                         Data := "DB_WTS_VFD_ManualAO".Data,
-                         RunDO => #PumpRunDO);
+                          PCControlEnable := TRUE,
+                          PCFrequency_Hz := #PumpFrequencyRequest_Hz,
+                          PCApplyRequest := #PumpFrequencyApplyRequest,
+                          PCRunRequest := #PumpStartRequest,
+                          Data := "DB_WTS_VFD_ManualAO".Data,
+                          RunDO => #PumpRunDO);
 
-"Tag_9" := #PumpRunDO[0];
-"Tag_10" := #PumpRunDO[1];
+"Q0_0" := #PumpRunDO[0] AND "DB_WTS_EmergencyStop".PumpPermit; // 小泵运行输出
+"Q0_1" := #PumpRunDO[1] AND "DB_WTS_EmergencyStop".PumpPermit; // 大泵运行输出
+
+
+

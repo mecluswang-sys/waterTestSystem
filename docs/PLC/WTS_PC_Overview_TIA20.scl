@@ -1,3 +1,85 @@
+﻿DATA_BLOCK "DB_WTS_LargePumpMap30"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      CalibrationConfirmed : BOOL;
+      PointCount : INT;
+      Pressure_kgf_cm2 : ARRAY[0..48] OF REAL;
+      Frequency_Hz : ARRAY[0..48] OF REAL;
+   END_VAR
+BEGIN
+   CalibrationConfirmed := FALSE;
+   PointCount := 8;
+   Pressure_kgf_cm2[0] := 0.15;
+   Frequency_Hz[0] := 5.0;
+   Pressure_kgf_cm2[1] := 0.90;
+   Frequency_Hz[1] := 10.0;
+   Pressure_kgf_cm2[2] := 2.13;
+   Frequency_Hz[2] := 15.0;
+   Pressure_kgf_cm2[3] := 3.88;
+   Frequency_Hz[3] := 20.0;
+   Pressure_kgf_cm2[4] := 6.19;
+   Frequency_Hz[4] := 25.0;
+   Pressure_kgf_cm2[5] := 8.76;
+   Frequency_Hz[5] := 30.0;
+   Pressure_kgf_cm2[6] := 12.03;
+   Frequency_Hz[6] := 35.0;
+   Pressure_kgf_cm2[7] := 15.79;
+   Frequency_Hz[7] := 40.0;
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_LargePumpMap" : REAL
+VERSION : 0.1
+   VAR_INPUT
+      TargetPressure_kgf_cm2 : REAL;
+   END_VAR
+   VAR_OUTPUT
+      Valid : BOOL;
+   END_VAR
+   VAR_TEMP
+      Index : INT;
+      Count : INT;
+      Pressure : REAL;
+      Frequency : REAL;
+      PreviousPressure : REAL;
+      PreviousFrequency : REAL;
+      Ratio : REAL;
+   END_VAR
+BEGIN
+   #Valid := FALSE;
+   #FC_WTS_LargePumpMap := 0.0;
+   #Count := "DB_WTS_LargePumpMap30".PointCount;
+   IF NOT "DB_WTS_LargePumpMap30".CalibrationConfirmed OR (#Count < 2) OR (#Count > 49) THEN
+      RETURN;
+   END_IF;
+   IF NOT ((#TargetPressure_kgf_cm2 >= 0.5) AND (#TargetPressure_kgf_cm2 <= 25.0)) THEN
+      RETURN;
+   END_IF;
+   #PreviousPressure := -1.0;
+   #PreviousFrequency := -1.0;
+   FOR #Index := 0 TO #Count - 1 DO
+      #Pressure := "DB_WTS_LargePumpMap30".Pressure_kgf_cm2[#Index];
+      #Frequency := "DB_WTS_LargePumpMap30".Frequency_Hz[#Index];
+      IF NOT ((#Pressure >= 0.0) AND (#Pressure <= 25.0) AND (#Pressure > #PreviousPressure) AND
+              (#Frequency >= 0.0) AND (#Frequency <= 50.0) AND (#Frequency > #PreviousFrequency)) THEN
+         #Valid := FALSE;
+         #FC_WTS_LargePumpMap := 0.0;
+         RETURN;
+      END_IF;
+      IF (#Index > 0) AND (#TargetPressure_kgf_cm2 >= #PreviousPressure) AND (#TargetPressure_kgf_cm2 <= #Pressure) THEN
+         #Ratio := (#TargetPressure_kgf_cm2 - #PreviousPressure) / (#Pressure - #PreviousPressure);
+         #FC_WTS_LargePumpMap := #PreviousFrequency + #Ratio * (#Frequency - #PreviousFrequency);
+         #Valid := TRUE;
+      END_IF;
+      #PreviousPressure := #Pressure;
+      #PreviousFrequency := #Frequency;
+   END_FOR;
+   IF #TargetPressure_kgf_cm2 > #PreviousPressure THEN
+      #FC_WTS_LargePumpMap := #PreviousFrequency;
+      #Valid := TRUE;
+   END_IF;
+END_FUNCTION
+
 DATA_BLOCK "DB_WTS_PC_Overview"
 { S7_Optimized_Access := 'FALSE' }
 VERSION : 0.1
@@ -5,6 +87,20 @@ VERSION : 0.1
       Buffer : ARRAY[0..511] OF BYTE;
    END_VAR
 BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN25_Bench"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      OutputCommand : BOOL;
+      OutputCommandDN50 : BOOL;
+      OutputCommandDN100 : BOOL;
+   END_VAR
+BEGIN
+   OutputCommand := FALSE;
+   OutputCommandDN50 := FALSE;
+   OutputCommandDN100 := FALSE;
 END_DATA_BLOCK
 
 FUNCTION "FC_WTS_PC_PutDWord" : Void
@@ -72,13 +168,22 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
 { S7_Optimized_Access := 'FALSE' }
    VAR_INPUT
       PcPermit : ARRAY[0..3] OF BOOL;
-      PumpStatus : ARRAY[0..3] OF BOOL;
+      PumpStatus : ARRAY[0..1] OF BOOL;
       PumpMappingValid : BOOL;
+      LargePumpPIDLocked : BOOL;
+      T1PIDHolding : BOOL;
+      LargePumpPIDActive : BOOL;
+      LargePumpLockedFrequency_Hz : REAL;
+      DN25StoppedValve : INT;
+      DN50StoppedValve : INT;
+      PumpInhibit : BOOL;
    END_VAR
    VAR_OUTPUT
       PumpStartRequest : ARRAY[0..1] OF BOOL;
       PumpFrequencyRequest_Hz : ARRAY[0..1] OF REAL;
       PumpFrequencyApplyRequest : ARRAY[0..1] OF BOOL; // 每次 PC 设定频率生成的单扫描应用脉冲
+      PumpAutoRequest : BOOL;
+      PumpTargetPressure_kgf_cm2 : REAL;
    END_VAR
    VAR
       Initialized : BOOL;
@@ -91,11 +196,18 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       PendingValve : INT;
       PendingGroup : INT;
       PendingTarget : USINT;
+      BlockedMove : BOOL;
+      BlockedSequence : DWORD;
       ResetPulse : BOOL;
       PublishTimer : TON;
       PublishTimerEnable : BOOL := TRUE;
       PumpStartState : ARRAY[0..1] OF BOOL;
       PumpFrequencyState_Hz : ARRAY[0..1] OF REAL;
+      PumpAutoState : BOOL;
+      PumpWasInhibited : BOOL;
+      InhibitedRequest : BOOL;
+      InhibitedSequence : DWORD;
+      PumpTargetState_kgf_cm2 : REAL;
    END_VAR
    VAR_TEMP
       Index : INT;
@@ -109,6 +221,8 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       PermitChanged : BOOL;
       Pipeline : "UDT_WTS_PipelineEngineering";
       RegValve : "UDT_WTS_RegValveEngineering";
+      LargePumpMapValid : BOOL;
+      LargePumpMappedFrequency_Hz : REAL;
    END_VAR
    BEGIN
    // 小泵 Pump1=AO2/Q0.0/I0.0；大泵 Pump2=AO1/Q0.1/I0.1。
@@ -124,6 +238,15 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       FOR #Index := 1 TO 3 DO
          "DB_WTS_SR40_ValveControl".Data.AirCommand[#Index] := FALSE;
       END_FOR;
+   END_IF;
+   IF NOT #Initialized OR (#PcPermit[1] <> #PreviousPermit[1]) THEN
+      "DB_WTS_DN25_Bench".OutputCommand := FALSE;
+   END_IF;
+   IF NOT #Initialized OR (#PcPermit[2] <> #PreviousPermit[2]) THEN
+      "DB_WTS_DN25_Bench".OutputCommandDN50 := FALSE;
+   END_IF;
+   IF NOT #Initialized OR (#PcPermit[3] <> #PreviousPermit[3]) THEN
+      "DB_WTS_DN25_Bench".OutputCommandDN100 := FALSE;
    END_IF;
    FOR #Index := 1 TO 15 DO
       #Group := 0;
@@ -147,13 +270,32 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
          #PumpFrequencyState_Hz[#Index] := 0.0;
       END_FOR;
    END_IF;
-   IF NOT #PumpMappingValid THEN
+   IF NOT #PumpMappingValid OR #PumpInhibit THEN
+      #PumpAutoState := FALSE;
+      #PumpTargetState_kgf_cm2 := 0.0;
       FOR #Index := 0 TO 1 DO
          #PumpStartState[#Index] := FALSE;
          #PumpFrequencyState_Hz[#Index] := 0.0;
       END_FOR;
    END_IF;
    #Sequence := "FC_WTS_PC_GetDWord"(Offset := 392);
+   IF #Sequence <> #InhibitedSequence THEN
+      #InhibitedRequest := FALSE;
+   END_IF;
+   IF #PumpInhibit OR #PumpWasInhibited THEN
+      #InhibitedSequence := #Sequence;
+      #InhibitedRequest := TRUE;
+   END_IF;
+   IF #Sequence <> #BlockedSequence THEN
+      #BlockedMove := FALSE;
+   END_IF;
+   IF (#Sequence <> #LastRequest) AND ("DB_WTS_PC_Overview".Buffer[386] = BYTE#1) THEN
+      #Device := BYTE_TO_INT("DB_WTS_PC_Overview".Buffer[387]);
+      IF (#Device > 0) AND ((#Device = #DN25StoppedValve) OR (#Device = #DN50StoppedValve)) THEN
+         #BlockedMove := TRUE;
+         #BlockedSequence := #Sequence;
+      END_IF;
+   END_IF;
    IF #PermitChanged THEN
       #LastRequest := #Sequence;
       #Ack := #Sequence;
@@ -169,6 +311,8 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       #ResultCode := BYTE#3;
       IF NOT #PcPermit[#PendingGroup] THEN
          #ResultCode := BYTE#1;
+      ELSIF (#PendingValve = #DN25StoppedValve) OR (#PendingValve = #DN50StoppedValve) THEN
+         #ResultCode := BYTE#3;
       ELSIF NOT "DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN
          #ResultCode := BYTE#7;
       ELSIF NOT "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#PendingValve] THEN
@@ -200,11 +344,17 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
          END_IF;
       ELSIF (#Operation = BYTE#3) AND (#Device >= 1) AND (#Device <= 7) THEN
          #Group := #Device / 2;
-      ELSIF ((#Operation = BYTE#4) OR (#Operation = BYTE#5)) AND
+      ELSIF ((#Operation = BYTE#4) OR (#Operation = BYTE#5) OR (#Operation = BYTE#8)) AND
          (#Device >= 1) AND (#Device <= 2) THEN
          #Group := 0;
       ELSIF (#Operation = BYTE#6) AND (#Device >= 1) AND (#Device <= 3) THEN
          #Group := #Device;
+      ELSIF (#Operation = BYTE#7) AND (#Device = 25) THEN
+         #Group := 1;
+      ELSIF (#Operation = BYTE#7) AND (#Device = 50) THEN
+         #Group := 2;
+      ELSIF (#Operation = BYTE#7) AND (#Device = 100) THEN
+         #Group := 3;
       END_IF;
       IF ("DB_WTS_PC_Overview".Buffer[384] <> BYTE#0) OR
          ("DB_WTS_PC_Overview".Buffer[385] <> BYTE#1) THEN
@@ -212,7 +362,7 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       ELSIF #Group >= 0 THEN
          IF NOT #PcPermit[#Group] THEN
             #ResultCode := BYTE#1;
-         ELSIF (((#Operation = BYTE#4) OR (#Operation = BYTE#5)) AND NOT #PumpMappingValid) THEN
+         ELSIF (((#Operation = BYTE#4) OR (#Operation = BYTE#5) OR (#Operation = BYTE#8)) AND (#InhibitedRequest OR NOT #PumpMappingValid)) THEN
             #ResultCode := BYTE#3;
          ELSIF (#Operation = BYTE#4) THEN
             #ResultCode := BYTE#2;
@@ -229,12 +379,32 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
                #PumpFrequencyState_Hz[#Device - 1] := #Value;
                #PumpFrequencyRequest_Hz[#Device - 1] := #Value;
                #PumpFrequencyApplyRequest[#Device - 1] := TRUE;
+               IF #Device = 2 THEN
+                  #PumpAutoState := FALSE;
+               END_IF;
                #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF (#Operation = BYTE#8) THEN
+            #ResultCode := BYTE#2;
+            IF (#Device = 2) AND (#Value >= 0.5) AND (#Value <= 25.0) THEN
+               #LargePumpMappedFrequency_Hz := "FC_WTS_LargePumpMap"(
+                  TargetPressure_kgf_cm2 := #Value,
+                  Valid => #LargePumpMapValid);
+               IF #LargePumpMapValid THEN
+                  #PumpAutoState := TRUE;
+                  #PumpTargetState_kgf_cm2 := #Value;
+                  #PumpFrequencyState_Hz[1] := #LargePumpMappedFrequency_Hz;
+                  #PumpFrequencyRequest_Hz[1] := #LargePumpMappedFrequency_Hz;
+                  #PumpFrequencyApplyRequest[1] := TRUE;
+                  #ResultCode := BYTE#0;
+               END_IF;
             END_IF;
          ELSIF (#Operation = BYTE#1) OR (#Operation = BYTE#2) THEN
             IF (#Operation = BYTE#1) AND (#Value = 0.0) THEN
                "DB_WTS_SR40_ValveControl".Data.Command[#Device] := 0;
                #ResultCode := BYTE#0;
+            ELSIF (#Operation = BYTE#1) AND #BlockedMove THEN
+               #ResultCode := BYTE#3;
             ELSIF ((#Operation = BYTE#1) AND ((#Value = 1.0) OR (#Value = 2.0))) OR
                ((#Operation = BYTE#2) AND (#Value = 0.0)) THEN
                #ResultCode := BYTE#3;
@@ -263,6 +433,20 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
                   END_IF;
                END_IF;
             END_IF;
+         ELSIF #Operation = BYTE#6 THEN
+            IF (#Value = 0.0) OR (#Value = 1.0) THEN
+               "DB_WTS_SR40_ValveControl".Data.AirCommand[#Device] := (#Value = 1.0);
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF #Operation = BYTE#7 THEN
+            IF (#Value = 0.0) OR (#Value = 1.0) THEN
+               CASE #Device OF
+                  25: "DB_WTS_DN25_Bench".OutputCommand := (#Value = 1.0);
+                  50: "DB_WTS_DN25_Bench".OutputCommandDN50 := (#Value = 1.0);
+                  100: "DB_WTS_DN25_Bench".OutputCommandDN100 := (#Value = 1.0);
+               END_CASE;
+               #ResultCode := BYTE#0;
+            END_IF;
          ELSIF #Operation = BYTE#3 THEN
             #ResultCode := BYTE#3;
             IF (#Device >= 1) AND (#Device <= 7) AND
@@ -277,6 +461,7 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
          #Ack := #LastRequest;
       END_IF;
    END_IF;
+   #PumpWasInhibited := #PumpInhibit;
    FOR #Group := 0 TO 3 DO
       #PreviousPermit[#Group] := #PcPermit[#Group];
    END_FOR;
@@ -284,6 +469,8 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       #PumpStartRequest[#Index] := #PumpStartState[#Index];
       #PumpFrequencyRequest_Hz[#Index] := #PumpFrequencyState_Hz[#Index];
    END_FOR;
+   #PumpAutoRequest := #PumpAutoState;
+   #PumpTargetPressure_kgf_cm2 := #PumpTargetState_kgf_cm2;
    // 到时发布一次；下一扫描将 IN 拉低一拍复位 TON，再开始下一周期。
    #PublishTimer(IN := #PublishTimerEnable, PT := T#100ms);
    IF #PublishTimerEnable AND #PublishTimer.Q THEN
@@ -344,10 +531,28 @@ FUNCTION_BLOCK "FB_WTS_PC_Overview"
       "FC_WTS_PC_PutReal"(Offset := 354, Value := #PumpFrequencyState_Hz[0]);
       "FC_WTS_PC_PutReal"(Offset := 358, Value := #PumpFrequencyState_Hz[1]);
    END_IF;
+   "DB_WTS_PC_Overview".Buffer[371] := BOOL_TO_BYTE(#PumpAutoState);
+   "FC_WTS_PC_PutReal"(Offset := 372, Value := #PumpTargetState_kgf_cm2);
+   "DB_WTS_PC_Overview".Buffer[376] := BOOL_TO_BYTE(#LargePumpPIDLocked);
+   "DB_WTS_PC_Overview".Buffer[377] := BOOL_TO_BYTE(#LargePumpPIDActive AND NOT #LargePumpPIDLocked);
+   "FC_WTS_PC_PutReal"(Offset := 378, Value := #LargePumpLockedFrequency_Hz);
+   IF #T1PIDHolding THEN
+      "DB_WTS_PC_Overview".Buffer[382] := BYTE#3;
+   ELSIF #LargePumpPIDActive THEN
+      "DB_WTS_PC_Overview".Buffer[382] := BYTE#2;
+   ELSE
+      "DB_WTS_PC_Overview".Buffer[382] := BYTE#1;
+   END_IF;
+   "DB_WTS_PC_Overview".Buffer[383] := BYTE#0;
    FOR #Index := 1 TO 3 DO
       "DB_WTS_PC_Overview".Buffer[362 + #Index] :=
          BOOL_TO_BYTE("DB_WTS_SR40_ValveControl".Data.AirCommand[#Index]);
    END_FOR;
+   "DB_WTS_PC_Overview".Buffer[366] := BYTE#16#D1;
+   "DB_WTS_PC_Overview".Buffer[367] := BOOL_TO_BYTE("DB_WTS_DN25_Bench".OutputCommand);
+   "DB_WTS_PC_Overview".Buffer[368] := BYTE#16#D2;
+   "DB_WTS_PC_Overview".Buffer[369] := BOOL_TO_BYTE("DB_WTS_DN25_Bench".OutputCommandDN50);
+   "DB_WTS_PC_Overview".Buffer[370] := BOOL_TO_BYTE("DB_WTS_DN25_Bench".OutputCommandDN100);
    FOR #Index := 0 TO 6 DO
       #RegValve := "FC_WTS_RegValveEngineering"(ValveIndex := #Index, InputData := "DB_WTS_RegValveAnalogIO".Data);
       #Offset := 240 + #Index * 12;

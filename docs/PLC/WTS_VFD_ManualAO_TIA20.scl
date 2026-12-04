@@ -1,13 +1,10 @@
-// ============================================================================
+﻿// ============================================================================
 // 变频器手动模拟量输出控制
 // 适用对象：西门子 TIA Portal V20，水介质电磁阀测试系统
 // 功能：
 //   1. 将大泵 AO1、小泵 AO2 的给定转换为 DAM99 单 WORD 电流值；
 //   2. 向外部模拟量写入服务发出写请求，并跟踪写入完成状态；
-//   3. 仅在总使能、远程 I/O 就绪且写入成功后允许运行。
-//
-/// 说明：本文件只负责控制请求与状态管理，不负责具体 Modbus/TCP 或远程 I/O 通信。
-/// AOWrite* 信号需要由上层 PLC 逻辑或通信功能块驱动并回写。
+//   3. 独立处理泵启停和模拟量写入，启停由总使能、远程 I/O 就绪和运行请求决定。
 // ============================================================================
 
 // 手动模拟量控制使用的数据结构。
@@ -21,7 +18,10 @@ VERSION : 0.1
       RunRequest       : ARRAY[0..1] OF BOOL;
       ResetFault       : BOOL; // 故障复位请求
       Setpoint_mA      : ARRAY[0..1] OF REAL; // 0=小泵 AO2，1=大泵 AO1；两路均 4.0～20.0 mA
-      AO2Hold_mA       : REAL; // AO2 保持给定；完整双通道帧使用当前小泵给定
+
+      // PID 稳定锁定状态
+      PIDLocked            : BOOL; // 已稳定，保持当前大泵频率
+      PIDLockedFrequency_Hz: REAL; // 锁定时的大泵频率
 
       // 现场运行反馈
       RunningFeedback  : ARRAY[0..1] OF BOOL; // 0=小泵 I0.0，1=大泵 I0.1
@@ -70,6 +70,8 @@ BEGIN
    Data.ResetFault := FALSE;
    Data.Setpoint_mA[0] := 4.0;
    Data.Setpoint_mA[1] := 4.0;
+   Data.PIDLocked := FALSE;
+   Data.PIDLockedFrequency_Hz := 0.0;
    Data.AOWriteRequest := FALSE;
    Data.AOWritePermit := FALSE;
    Data.WriteQueued := FALSE;
@@ -93,6 +95,15 @@ VERSION : 0.1
       PCFrequency_Hz   : ARRAY[0..1] OF REAL; // 小泵、大泵 0..50 Hz
       PCApplyRequest   : ARRAY[0..1] OF BOOL;
       PCRunRequest     : ARRAY[0..1] OF BOOL;
+      PIDAutoRequest   : BOOL;              // 界面仍处于大泵压力自动模式
+      PIDControlEnable : BOOL;              // PID 当前有效并处于自动控制状态
+      PIDOutput_pct    : REAL;              // PID_Compact 输出 0..100%
+      PIDPressureValid : BOOL;
+      PIDTarget_kgf_cm2: REAL;
+      PIDPressure_kgf_cm2 : REAL;
+      PIDPressureSampleCount : UDINT;
+      PIDStableTolerance : REAL;            // 压力稳定容差，kgf/cm2
+      PIDStableTime    : TIME;              // 容差内连续稳定时间
    END_VAR
    VAR_IN_OUT
       Data : "UDT_WTS_VFD_ManualAO";
@@ -103,35 +114,120 @@ VERSION : 0.1
    VAR
       ApplyEdge : ARRAY[0..1] OF R_TRIG;
       PCApplyEdge : ARRAY[0..1] OF R_TRIG;
-      PCControlActive : BOOL; // 上一扫描 PC 是否拥有控制权，用于检测控制权撤销
+      PIDLastApplied_pct : REAL;
+      PIDRequested_pct : REAL;
+      PIDWriteActive : BOOL;
+      PIDLimited_pct : REAL;
+      PIDLastTarget_kgf_cm2 : REAL;
+      PIDStableTimer : TON;
+      PIDTargetInitialized : BOOL;
+      PIDLastPressureSampleCount : UDINT;
+      PIDStableSampleCount : UINT;
+      StartupInitialized : BOOL;
    END_VAR
    VAR_TEMP
       SetpointValid : BOOL;
-      PCFrequencyValid : BOOL;
       LargeValid : BOOL;
       SmallValid : BOOL;
       PumpIndex : INT;
       ApplyIndex : INT;
       ApplyCount : INT;
       ApplyAny : BOOL;
-   END_VAR
- BEGIN
-   // 默认寄存器基址为 0x0050；单泵应用时按目标泵选择 0x0050 或 0x0051。
-   RunDO[0] := FALSE;
-   RunDO[1] := FALSE;
-   Data.AOWriteAddress := 99;
-   Data.AOWriteStart := 16#0050;
-   Data.AOWriteLength := 2;
-   Data.RunningFeedback := RunningFeedback;
-   #ApplyAny := FALSE;
-   #ApplyCount := 0;
-   #ApplyIndex := 0;
-   FOR #PumpIndex := 0 TO 1 DO
-      #PCApplyEdge[#PumpIndex](CLK := PCApplyRequest[#PumpIndex]);
-      #ApplyEdge[#PumpIndex](CLK := Data.ApplyRequest[#PumpIndex] OR
-         (PCControlEnable AND #PCApplyEdge[#PumpIndex].Q));
-      IF #PCApplyEdge[#PumpIndex].Q AND
-         (PCFrequency_Hz[#PumpIndex] >= 0.0) AND (PCFrequency_Hz[#PumpIndex] <= 50.0) THEN
+      PIDControlActive : BOOL;
+      PIDRequestThisScan : BOOL;
+      PIDTargetChanged : BOOL;
+      PIDWithinTolerance : BOOL;
+      PIDNewPressureSample : BOOL;
+    END_VAR
+  BEGIN
+    // 默认寄存器基址为 0x0050；单泵应用时按目标泵选择 0x0050 或 0x0051。
+    RunDO[0] := FALSE;
+    RunDO[1] := FALSE;
+    Data.AOWriteAddress := 99;
+    Data.AOWriteStart := 16#0050;
+    Data.AOWriteLength := 2;
+    Data.RunningFeedback := RunningFeedback;
+    #ApplyAny := FALSE;
+    #ApplyCount := 0;
+    #ApplyIndex := 0;
+    #PIDRequestThisScan := FALSE;
+    #PIDLimited_pct := LIMIT(MN := 10.0, IN := PIDOutput_pct, MX := 80.0);
+    #PIDControlActive := PIDControlEnable AND
+       (PIDOutput_pct >= 0.0) AND (PIDOutput_pct <= 100.0);
+    // 上电/热重启后只在泵停止时尝试将两路 AO 写为 4 mA；不等待也不阻止 RUN。
+    IF NOT #StartupInitialized THEN
+       #StartupInitialized := TRUE;
+       IF NOT PCRunRequest[0] AND NOT PCRunRequest[1] THEN
+          Data.Setpoint_mA[0] := 4.0;
+          Data.Setpoint_mA[1] := 4.0;
+          #ApplyAny := TRUE;
+          #ApplyCount := 2;
+          #ApplyIndex := 1;
+       END_IF;
+    END_IF;
+    #PIDTargetChanged := #PIDTargetInitialized AND
+       (ABS(PIDTarget_kgf_cm2 - #PIDLastTarget_kgf_cm2) > 0.001);
+    IF NOT #PIDTargetInitialized THEN
+       #PIDTargetInitialized := TRUE;
+       #PIDLastTarget_kgf_cm2 := PIDTarget_kgf_cm2;
+       Data.PIDLocked := FALSE;
+       Data.PIDLockedFrequency_Hz := 0.0;
+       #PIDLastPressureSampleCount := PIDPressureSampleCount;
+       #PIDStableSampleCount := 0;
+    ELSIF #PIDTargetChanged THEN
+       #PIDLastTarget_kgf_cm2 := PIDTarget_kgf_cm2;
+       Data.PIDLocked := FALSE;
+       Data.PIDLockedFrequency_Hz := 0.0;
+       #PIDLastPressureSampleCount := PIDPressureSampleCount;
+       #PIDStableSampleCount := 0;
+    END_IF;
+    IF NOT PIDAutoRequest THEN
+       Data.PIDLocked := FALSE;
+       Data.PIDLockedFrequency_Hz := 0.0;
+       #PIDStableSampleCount := 0;
+       #PIDLastPressureSampleCount := PIDPressureSampleCount;
+    END_IF;
+    IF NOT PCRunRequest[1] OR NOT PCControlEnable THEN
+       Data.PIDLocked := FALSE;
+       Data.PIDLockedFrequency_Hz := 0.0;
+       #PIDStableSampleCount := 0;
+       #PIDLastPressureSampleCount := PIDPressureSampleCount;
+    END_IF;
+    #PIDWithinTolerance := PIDAutoRequest AND PIDPressureValid AND
+       (PIDStableTolerance >= 0.0) AND
+       (ABS(PIDTarget_kgf_cm2 - PIDPressure_kgf_cm2) <= PIDStableTolerance) AND
+       PCRunRequest[1] AND NOT Data.PIDLocked;
+    #PIDNewPressureSample := PIDPressureValid AND
+       (PIDPressureSampleCount <> #PIDLastPressureSampleCount);
+    IF #PIDNewPressureSample THEN
+       #PIDLastPressureSampleCount := PIDPressureSampleCount;
+       IF #PIDWithinTolerance THEN
+          IF #PIDStableSampleCount < UINT#65535 THEN
+             #PIDStableSampleCount := #PIDStableSampleCount + UINT#1;
+          END_IF;
+       ELSE
+          #PIDStableSampleCount := 0;
+       END_IF;
+    ELSIF NOT #PIDWithinTolerance THEN
+       #PIDStableSampleCount := 0;
+    END_IF;
+    #PIDStableTimer(IN := #PIDWithinTolerance, PT := PIDStableTime);
+    IF PIDAutoRequest AND #PIDStableTimer.Q AND NOT Data.PIDLocked AND
+       (#PIDStableSampleCount >= UINT#2) AND
+       NOT Data.WritePending AND NOT Data.AOWriteBusy AND NOT Data.AOWriteRequest THEN
+       Data.PIDLocked := TRUE;
+       Data.PIDLockedFrequency_Hz := #PIDLastApplied_pct * 0.5;
+    END_IF;
+    #PIDControlActive := #PIDControlActive AND PIDAutoRequest AND NOT Data.PIDLocked;
+    FOR #PumpIndex := 0 TO 1 DO
+       #PCApplyEdge[#PumpIndex](CLK := PCApplyRequest[#PumpIndex]);
+      #ApplyEdge[#PumpIndex](CLK :=
+         ((#PumpIndex <> 1) OR NOT #PIDControlActive) AND
+         (Data.ApplyRequest[#PumpIndex] OR
+          (PCControlEnable AND #PCApplyEdge[#PumpIndex].Q)));
+      IF ((#PumpIndex <> 1) OR NOT #PIDControlActive) AND
+         #PCApplyEdge[#PumpIndex].Q AND
+          (PCFrequency_Hz[#PumpIndex] >= 0.0) AND (PCFrequency_Hz[#PumpIndex] <= 50.0) THEN
          IF #PumpIndex = 0 THEN
             Data.Setpoint_mA[0] := 4.0 + PCFrequency_Hz[0] * 16.0 / 50.0;
          ELSE
@@ -143,16 +239,22 @@ VERSION : 0.1
          #ApplyCount := #ApplyCount + 1;
          #ApplyIndex := #PumpIndex;
       END_IF;
-   END_FOR;
-   IF #PCControlActive AND NOT PCControlEnable THEN
-      Data.RunRequest[0] := FALSE;
-      Data.RunRequest[1] := FALSE;
+    END_FOR;
+   IF #PIDControlActive AND NOT #PIDWriteActive AND
+      NOT Data.WritePending AND NOT Data.AOWriteBusy AND NOT Data.AOWriteRequest AND
+      (#PIDLimited_pct <> #PIDLastApplied_pct) THEN
+      Data.Setpoint_mA[1] := 4.0 + #PIDLimited_pct * 16.0 / 100.0;
+      #PIDRequested_pct := #PIDLimited_pct;
+      #PIDRequestThisScan := TRUE;
+      #ApplyAny := TRUE;
+      #ApplyCount := 1;
+      #ApplyIndex := 1;
    END_IF;
    IF PCControlEnable THEN
-      Data.RunRequest[0] := PCRunRequest[0];
-      Data.RunRequest[1] := PCRunRequest[1];
+      FOR #PumpIndex := 0 TO 1 DO
+         Data.RunRequest[#PumpIndex] := PCRunRequest[#PumpIndex];
+      END_FOR;
    END_IF;
-   #PCControlActive := PCControlEnable;
    #SmallValid := (Data.Setpoint_mA[0] >= 4.0) AND (Data.Setpoint_mA[0] <= 20.0);
    #LargeValid := (Data.Setpoint_mA[1] >= 4.0) AND (Data.Setpoint_mA[1] <= 20.0);
    #SetpointValid := #SmallValid AND #LargeValid;
@@ -185,25 +287,37 @@ VERSION : 0.1
          Data.WriteApplied := TRUE;
          Data.WriteFault := FALSE;
          Data.WriteStatus := Data.AOWriteLastStatus;
-      ELSIF Data.AOWriteError THEN
+         IF #PIDWriteActive THEN
+            #PIDLastApplied_pct := #PIDRequested_pct;
+            #PIDWriteActive := FALSE;
+         END_IF;
+       ELSIF Data.AOWriteError THEN
          Data.WriteQueued := FALSE;
          Data.WritePending := FALSE;
          Data.WriteApplied := FALSE;
          Data.WriteFault := TRUE;
          Data.WriteStatus := Data.AOWriteLastStatus;
-      ELSIF Data.AOWriteBlocked THEN
+         #PIDWriteActive := FALSE;
+       ELSIF Data.AOWriteBlocked THEN
          Data.WriteQueued := FALSE;
          Data.WritePending := FALSE;
          Data.WriteApplied := FALSE;
          Data.WriteBlocked := TRUE;
          Data.WriteStatus := Data.AOWriteLastStatus;
-      END_IF;
+         #PIDWriteActive := FALSE;
+       END_IF;
+    END_IF;
+
+   IF NOT #PIDControlActive THEN
+      #PIDWriteActive := FALSE;
    END_IF;
 
    // 失去总使能或远程 I/O 时撤销运行请求；AO 写故障只记录，不联锁启停。
    IF NOT Data.CommissioningEnable OR NOT RemoteIOReady THEN
       Data.RunRequest[0] := FALSE;
       Data.RunRequest[1] := FALSE;
+      Data.PIDLocked := FALSE;
+      Data.PIDLockedFrequency_Hz := 0.0;
    END_IF;
 
    // “应用设定值”上升沿：检查全部前置条件后建立写入任务。
@@ -226,8 +340,9 @@ VERSION : 0.1
           Data.WritePending := TRUE;
           Data.WriteApplied := FALSE;
           Data.WriteBlocked := FALSE;
-      END_IF;
-   END_IF;
+          #PIDWriteActive := #PIDRequestThisScan;
+       END_IF;
+    END_IF;
 
    // 未被通信服务接管前持续保持请求，避免单扫描周期请求脉冲丢失。
    IF Data.WriteQueued AND NOT Data.AOWriteAccepted AND

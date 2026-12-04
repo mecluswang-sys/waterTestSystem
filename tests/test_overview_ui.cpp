@@ -46,6 +46,33 @@ int main(int argc, char **argv)
     QTimer::singleShot(150, &app, [&]
                        {
         bool valid = true;
+        {
+            QByteArray snapshot(512, '\0');
+            snapshot[362] = 2;
+            snapshot[371] = 1;
+            snapshot[376] = 1;
+            snapshot[378] = '\x42';
+            snapshot[240] = '\x42';
+            snapshot[241] = '\x2c';
+            snapshot[248] = 1;
+            auto checkStatus = [&](const QString &expected) {
+                panel.testUpdateImage(snapshot, false);
+                const auto display = panel.testSensorDisplay("Pump2");
+                return display.contains(expected) && !display.contains("Hz");
+            };
+            bool statusOk = checkStatus(QStringLiteral("T1 PID状态未提供"));
+            snapshot[382] = 1;
+            statusOk &= checkStatus(QStringLiteral("T1 PID待机"));
+            snapshot[382] = 2;
+            statusOk &= checkStatus(QStringLiteral("T1 PID调节中"));
+            snapshot[382] = 3;
+            statusOk &= checkStatus(QStringLiteral("T1 已锁定：保持 43.0%"));
+            snapshot[248] = 0;
+            statusOk &= checkStatus(QStringLiteral("T1 已锁定：给定无效"));
+            std::cout << (statusOk ? "PASS" : "FAIL") << ": T1 pressure PID display\n";
+            valid = statusOk;
+            panel.testUpdateImage({}, false);
+        }
         auto save = [&](const QString &name) {
             app.processEvents();
             const QImage image = panel.grab().toImage();
@@ -77,6 +104,14 @@ int main(int argc, char **argv)
                 !label->text().contains(QStringLiteral("正在连接")) &&
                 !label->text().contains(QStringLiteral("在线 / PC 独立请求接口"));
         auto *view = panel.findChild<QGraphicsView *>();
+        auto *verticalDivider = panel.findChild<QFrame *>("overviewVerticalDivider");
+        auto *horizontalDivider = panel.findChild<QFrame *>("overviewHorizontalDivider");
+        auto *deviceControls = panel.findChild<QWidget *>("overviewDeviceControls");
+        auto *automationPanel = panel.findChild<QWidget *>("overviewAutomationPanel");
+        valid = valid && verticalDivider && verticalDivider->width() == 2 &&
+            horizontalDivider && horizontalDivider->height() == 2 &&
+            deviceControls && automationPanel && deviceControls->isVisible() && automationPanel->isVisible() &&
+            deviceControls->geometry().bottom() < automationPanel->geometry().top();
         auto *deviceOpen = panel.findChild<QPushButton *>("deviceOpenButton");
         auto *deviceClose = panel.findChild<QPushButton *>("deviceCloseButton");
         auto *deviceStop = panel.findChild<QPushButton *>("deviceStopButton");
@@ -84,6 +119,36 @@ int main(int argc, char **argv)
         valid = valid && deviceOpen && deviceClose && deviceStop && deviceReset &&
             !deviceOpen->isEnabled() && !deviceClose->isEnabled() &&
             !deviceStop->isEnabled() && !deviceReset->isEnabled();
+        {
+            QByteArray snapshot(512, '\0');
+            snapshot[16] = '\x3f';
+            snapshot[17] = '\x80';
+            snapshot[20] = 1;
+            panel.testUpdateImage(snapshot, false);
+            valid = valid && panel.testSensorDisplay("P1").startsWith("1.000|");
+            snapshot[20] = 0;
+            snapshot[21] = 2;
+            panel.testUpdateImage(snapshot, false);
+            valid = valid && panel.testSensorDisplay("P1").contains(QStringLiteral("1.000|kgf/cm² / 上次数值，采集无效"));
+            QEventLoop delay;
+            QTimer::singleShot(1600, &delay, &QEventLoop::quit);
+            delay.exec();
+            panel.testUpdateImage(snapshot, false);
+            valid = valid && panel.testSensorDisplay("P1").startsWith("--|");
+            snapshot[20] = 1;
+            snapshot[21] = 0;
+            panel.testUpdateImage(snapshot, false);
+            snapshot[20] = 0;
+            snapshot[21] = 3;
+            panel.testUpdateImage(snapshot, false);
+            valid = valid && panel.testSensorDisplay("P1").startsWith("--|");
+            snapshot[20] = 1;
+            snapshot[21] = 0;
+            panel.testUpdateImage(snapshot, false);
+            panel.testUpdateImage({}, false);
+            panel.testUpdateImage(QByteArray(512, '\0'), false);
+            valid = valid && panel.testSensorDisplay("P1").startsWith("--|");
+        }
         if (view) {
             QGraphicsLineItem *smallPumpPipe = nullptr;
             QGraphicsLineItem *largePumpPipe = nullptr;
@@ -93,13 +158,13 @@ int main(int argc, char **argv)
             for (auto *item : view->scene()->items()) {
                 auto *pipe = qgraphicsitem_cast<QGraphicsLineItem *>(item);
                 if (!pipe) continue;
-                if (pipe->line() == QLineF(90, 110, 672, 110)) smallPumpPipe = pipe;
-                if (pipe->line() == QLineF(90, 270, 672, 270)) largePumpPipe = pipe;
+                if (pipe->line() == QLineF(90, 270, 1190, 270)) smallPumpPipe = pipe;
+                if (pipe->line() == QLineF(90, 110, 790, 110)) largePumpPipe = pipe;
                 if (pipe->line() == QLineF(90, 110, 90, 900)) sharedPumpPipe = pipe;
                 if (pipe->line() == QLineF(250, 900, 400, 900)) commonPipe = pipe;
-                if (pipe->line() == QLineF(90, 740, 1290, 740)) branchPipes[0] = pipe;
-                if (pipe->line() == QLineF(90, 580, 1290, 580)) branchPipes[1] = pipe;
-                if (pipe->line() == QLineF(90, 420, 1290, 420)) branchPipes[2] = pipe;
+                if (pipe->line() == QLineF(90, 740, 1590, 740)) branchPipes[0] = pipe;
+                if (pipe->line() == QLineF(90, 580, 1590, 580)) branchPipes[1] = pipe;
+                if (pipe->line() == QLineF(90, 420, 1590, 420)) branchPipes[2] = pipe;
             }
             valid = valid && smallPumpPipe && largePumpPipe && sharedPumpPipe && commonPipe &&
                 branchPipes[0] && branchPipes[1] && branchPipes[2];
@@ -193,7 +258,6 @@ int main(int argc, char **argv)
             {
                 const QString key = item->data(0).toString();
                 if (!key.isEmpty()) positions.insert(key, item->pos());
-                if (key == "WaterSource") valid = valid && item->toolTip() == QStringLiteral("共用水源");
                 if (key == "Pump1") valid = valid && item->toolTip() == QStringLiteral("小泵");
                 if (key == "Pump2") valid = valid && item->toolTip() == QStringLiteral("大泵");
                 if (key.startsWith('S'))
@@ -221,17 +285,18 @@ int main(int argc, char **argv)
             }
             valid = valid && internalBallKeys.size() == 15 &&
                 airValveKeys == QSet<QString>({"A1", "A2", "A3"}) &&
-                positions.contains("WaterSource") && !positions.contains("Tank1") && !positions.contains("Tank2") &&
-                positions.contains("S1") && positions.contains("S3") &&
-                positions["WaterSource"] == QPointF(740, 190) &&
-                positions["WaterSource"].x() > positions["S1"].x() && positions["WaterSource"].x() > positions["S3"].x() &&
-                positions["P3"].y() > positions["WaterSource"].y() &&
+                !positions.contains("WaterSource") && !positions.contains("Tank1") && !positions.contains("Tank2") &&
+                positions.value("S4") == QPointF(420, 110) && positions.value("P2") == QPointF(520, 110) &&
+                positions.value("S3") == QPointF(620, 110) && positions.value("Pump2") == QPointF(740, 110) &&
+                positions.value("S2") == QPointF(310, 270) && positions.value("P1") == QPointF(830, 270) &&
+                positions.value("S1") == QPointF(950, 270) && positions.value("Pump1") == QPointF(1140, 270) &&
                 positions["P3"].y() == positions["S5"].y() && positions["S5"].y() == positions["T1"].y() &&
                 positions["P3"].x() < positions["S5"].x() && positions["S5"].x() < positions["T1"].x() &&
                 positions["S12"].y() < positions["S9"].y() && positions["S9"].y() < positions["S6"].y() &&
                 positions["P3"].y() == 900 && positions["S5"].y() == 900 && positions["T1"].y() == 900 &&
                 positions["P3"].x() == 170 && positions["S5"].x() == 325 && positions["T1"].x() == 485 &&
                 positions["S12"].y() == 420 && positions["S9"].y() == 580 && positions["S6"].y() == 740 &&
+                positions["P14"].x() - positions["S12"].x() == 104 &&
                 positions["S15"].x() > 900 && positions["S8"].x() > 900 && positions["S11"].x() > 900;
             const QRectF sceneRect = view->scene()->sceneRect();
             valid = valid && sceneRect.bottom() - (positions["T1"].y() + 76) >= 60;
@@ -240,8 +305,6 @@ int main(int argc, char **argv)
                 int branchTaps = 0;
                 int branchPipes = 0;
                 bool downPipeConnected = false;
-                bool sharedSourceManifold = false;
-                bool sharedSourceLink = false;
                 int lowerPipeSegments = 0;
                 for (auto *item : view->scene()->items()) {
                     auto *junction = qgraphicsitem_cast<QGraphicsEllipseItem *>(item);
@@ -253,24 +316,19 @@ int main(int argc, char **argv)
                     auto *pipe = qgraphicsitem_cast<QGraphicsLineItem *>(item);
                     if (pipe) {
                         const QLineF segment = pipe->line();
-                        if (qFuzzyCompare(segment.x1(), 672.0) && qFuzzyCompare(segment.x2(), 672.0) &&
-                            qFuzzyCompare(segment.y1(), 110.0) && qFuzzyCompare(segment.y2(), 270.0)) sharedSourceManifold = true;
-                        if (qFuzzyCompare(segment.x1(), 672.0) && qFuzzyCompare(segment.x2(), 694.0) &&
-                            qFuzzyCompare(segment.y1(), 190.0) && qFuzzyCompare(segment.y2(), 190.0)) sharedSourceLink = true;
                         if (qFuzzyCompare(segment.x1(), 90.0) && qFuzzyCompare(segment.x2(), 90.0) &&
                             qFuzzyCompare(segment.y1(), 110.0) && qFuzzyCompare(segment.y2(), 900.0)) downPipeConnected = true;
                         if (qFuzzyCompare(segment.y1(), 900.0) && qFuzzyCompare(segment.y2(), 900.0) &&
                             ((qFuzzyCompare(segment.x1(), 90.0) && qFuzzyCompare(segment.x2(), 250.0)) ||
                              (qFuzzyCompare(segment.x1(), 250.0) && qFuzzyCompare(segment.x2(), 400.0)) ||
                              (qFuzzyCompare(segment.x1(), 400.0) && qFuzzyCompare(segment.x2(), 570.0)))) ++lowerPipeSegments;
-                        if (qFuzzyCompare(segment.y1(), segment.y2()) && qFuzzyCompare(segment.x1(), 90.0) && qFuzzyCompare(segment.x2(), 1290.0) &&
+                        if (qFuzzyCompare(segment.y1(), segment.y2()) && qFuzzyCompare(segment.x1(), 90.0) && qFuzzyCompare(segment.x2(), 1590.0) &&
                             (qFuzzyCompare(segment.y1(), 420.0) || qFuzzyCompare(segment.y1(), 580.0) || qFuzzyCompare(segment.y1(), 740.0))) ++branchPipes;
-                        valid = valid && !(qFuzzyCompare(segment.y1(), segment.y2()) && qFuzzyCompare(segment.x1(), 90.0) && qFuzzyCompare(segment.x2(), 1290.0) &&
+                        valid = valid && !(qFuzzyCompare(segment.y1(), segment.y2()) && qFuzzyCompare(segment.x1(), 90.0) && qFuzzyCompare(segment.x2(), 1590.0) &&
                             (qFuzzyCompare(segment.y1(), 860.0) || qFuzzyCompare(segment.y1(), 1020.0) || qFuzzyCompare(segment.y1(), 1180.0)));
                     }
                 }
-                valid = valid && branchTaps == 3 && branchPipes == 3 && downPipeConnected && lowerPipeSegments == 3 &&
-                    sharedSourceManifold && sharedSourceLink;
+                valid = valid && branchTaps == 3 && branchPipes == 3 && downPipeConnected && lowerPipeSegments == 3;
             }
         }
         if (filter) filter->setCurrentIndex(2);
@@ -302,12 +360,68 @@ int main(int argc, char **argv)
         if (filter) filter->setCurrentIndex(0);
         if (view) {
             for (auto *item : view->scene()->items()) {
+                if (item->data(0).toString() == "DN25") {
+                    QGraphicsSceneMouseEvent event(QEvent::GraphicsSceneMousePress);
+                    event.setButton(Qt::LeftButton);
+                    view->scene()->sendEvent(item, &event);
+                }
+            }
+            valid = valid && deviceOpen->isVisible() && deviceClose->isVisible() &&
+                deviceOpen->text() == QStringLiteral("打开") && deviceClose->text() == QStringLiteral("关闭") &&
+                !deviceOpen->isEnabled() && !deviceClose->isEnabled();
+            if (deviceOpen && deviceClose) {
+                QByteArray snapshot(512, '\0');
+                snapshot[2] = 2;
+                panel.testUpdateImage(snapshot, true);
+                valid = valid && !deviceOpen->isEnabled() && !deviceClose->isEnabled();
+                snapshot[366] = static_cast<char>(0xD1);
+                panel.testUpdateImage(snapshot, true);
+                valid = valid && deviceOpen->isEnabled() && deviceClose->isEnabled();
+                snapshot[367] = 1;
+                panel.testUpdateImage(snapshot, true);
+                bool commandShown = false;
+                for (auto *label : panel.findChildren<QLabel *>())
+                    commandShown |= label->text() == QStringLiteral("输出命令：打开");
+                valid = valid && deviceOpen->isEnabled() && deviceClose->isEnabled() && commandShown;
+                snapshot[2] = 0;
+                panel.testUpdateImage(snapshot, true);
+                valid = valid && !deviceOpen->isEnabled() && !deviceClose->isEnabled();
+                panel.testUpdateImage({}, false);
+            }
+            for (int benchNumber : {50, 100}) {
+                for (auto *item : view->scene()->items()) {
+                    if (item->data(0).toString() == QStringLiteral("DN%1").arg(benchNumber)) {
+                        QGraphicsSceneMouseEvent event(QEvent::GraphicsSceneMousePress);
+                        event.setButton(Qt::LeftButton);
+                        view->scene()->sendEvent(item, &event);
+                    }
+                }
+                QByteArray snapshot(512, '\0');
+                snapshot[2] = static_cast<char>(benchNumber == 50 ? 4 : 8);
+                snapshot[366] = static_cast<char>(0xD1);
+                panel.testUpdateImage(snapshot, true);
+                valid = valid && deviceOpen->isVisible() && deviceClose->isVisible() &&
+                    !deviceOpen->isEnabled() && !deviceClose->isEnabled();
+                snapshot[368] = static_cast<char>(0xD2);
+                snapshot[benchNumber == 50 ? 369 : 370] = 1;
+                panel.testUpdateImage(snapshot, true);
+                bool commandShown = false;
+                for (auto *label : panel.findChildren<QLabel *>())
+                    commandShown |= label->text() == QStringLiteral("输出命令：打开");
+                valid = valid && deviceOpen->isEnabled() && deviceClose->isEnabled() && commandShown;
+                snapshot[2] = 0;
+                panel.testUpdateImage(snapshot, true);
+                valid = valid && !deviceOpen->isEnabled() && !deviceClose->isEnabled();
+                panel.testUpdateImage({}, false);
+            }
+            for (auto *item : view->scene()->items()) {
                 if (item->data(0).toString() == "T1") {
                     QGraphicsSceneMouseEvent event(QEvent::GraphicsSceneMousePress);
                     event.setButton(Qt::LeftButton);
                     view->scene()->sendEvent(item, &event);
                 }
             }
+            valid = valid && !deviceOpen->isVisible() && !deviceClose->isVisible();
         }
         auto *deviceApply = panel.findChild<QPushButton *>("deviceApplyButton");
         auto *deviceSetpoint = panel.findChild<QDoubleSpinBox *>("deviceSetpoint");
@@ -336,6 +450,48 @@ int main(int argc, char **argv)
         }
         valid = valid && frequency && frequency->minimum() == 0.0 && frequency->maximum() == 50.0 &&
             frequency->suffix() == QStringLiteral(" Hz") && hasPumpStart && hasPumpStop && hasPumpSet;
+        auto *pressureTarget = panel.findChild<QDoubleSpinBox *>("pressureTargetDraft");
+        auto *pressureControl = panel.findChild<QPushButton *>("pumpControlMode");
+        valid = valid && pressureTarget && pressureControl && !pressureTarget->isVisible() &&
+            !pressureControl->isVisible() && !pressureControl->isEnabled();
+        if (view && pressureTarget && pressureControl) {
+            for (auto *item : view->scene()->items()) {
+                if (item->data(0).toString() == "Pump2") {
+                    QGraphicsSceneMouseEvent event(QEvent::GraphicsSceneMousePress);
+                    event.setButton(Qt::LeftButton);
+                    view->scene()->sendEvent(item, &event);
+                }
+            }
+            QByteArray manual(512, '\0');
+            manual[2] = 1;
+            manual[362] = 3;
+            manual[372] = '\x41';
+            manual[373] = '\x48';
+            panel.testUpdateImage(manual, true);
+            pressureTarget->setValue(12.5);
+            pressureControl->click();
+            bool draftOk = pressureTarget->isVisible() && pressureTarget->value() == 0 && !deviceApply->isEnabled();
+            panel.testUpdateImage(manual, true);
+            draftOk &= pressureTarget->value() == 0 && !deviceApply->isEnabled();
+            pressureTarget->setValue(0.49);
+            draftOk &= !deviceApply->isEnabled();
+            pressureTarget->setValue(5.5);
+            draftOk &= deviceApply->isEnabled() && pressureControl->isEnabled();
+            pressureControl->click();
+            draftOk &= !pressureTarget->isVisible();
+            pressureControl->click();
+            draftOk &= pressureTarget->value() == 0 && !deviceApply->isEnabled();
+            std::cout << (draftOk ? "PASS" : "FAIL") << ": pressure mode clears draft before apply\n";
+            valid = valid && draftOk;
+            for (auto *item : view->scene()->items()) {
+                if (item->data(0).toString() == "Pump1") {
+                    QGraphicsSceneMouseEvent event(QEvent::GraphicsSceneMousePress);
+                    event.setButton(Qt::LeftButton);
+                    view->scene()->sendEvent(item, &event);
+                }
+            }
+            valid = valid && !pressureTarget->isVisible() && !pressureControl->isVisible();
+        }
         if (deviceOpen && deviceClose && deviceStop && deviceReset && deviceApply) {
             QByteArray snapshot(512, '\0');
             snapshot[2] = 1;

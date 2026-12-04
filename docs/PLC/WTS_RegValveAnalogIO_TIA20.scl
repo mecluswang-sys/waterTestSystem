@@ -107,48 +107,50 @@ VERSION : 0.1
       RawSpan     : REAL;
       RawValue    : REAL;
       Command_mA  : REAL;
-      AllAOValid  : BOOL;
-      AllSR40Valid: BOOL;
    END_VAR
 BEGIN
-   #AllAOValid := TRUE;
-   #AllSR40Valid := TRUE;
-
    FOR #Index := 0 TO 6 DO
-      #RawSpan := INT_TO_REAL(IOData.AO_RawAt20mA[#Index] - IOData.AO_RawAt4mA[#Index]);
+      #RawSpan := INT_TO_REAL(IOData.AO_RawAt20mA[#Index]) - INT_TO_REAL(IOData.AO_RawAt4mA[#Index]);
       #Command_mA := IOData.AO_Command_mA[#Index];
-
+      #AO_Valid[#Index] := (#RawSpan > 0.0) AND (#Command_mA >= 4.0) AND (#Command_mA <= 20.0);
       IF IOData.AO_UsePercent[#Index] THEN
-         #Command_mA := 4.0 + IOData.AO_Command_pct[#Index] * 0.16;
+         #AO_Valid[#Index] := (#RawSpan > 0.0) AND (IOData.AO_Command_pct[#Index] >= 0.0) AND (IOData.AO_Command_pct[#Index] <= 100.0);
+         IF #AO_Valid[#Index] THEN
+            #Command_mA := 4.0 + IOData.AO_Command_pct[#Index] * 0.16;
+         END_IF;
       END_IF;
-
-      #RawValue := INT_TO_REAL(IOData.AO_RawAt4mA[#Index]) +
-                   ((#Command_mA - 4.0) * #RawSpan / 16.0);
-      #AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
-      #AO_Valid[#Index] := TRUE;
-      IOData.AO_RawOut[#Index] := #AO_RawOut[#Index];
+      IF #AO_Valid[#Index] THEN
+         #RawValue := INT_TO_REAL(IOData.AO_RawAt4mA[#Index]) +
+                      ((#Command_mA - 4.0) * #RawSpan / 16.0);
+         IOData.AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
+      END_IF;
+      #AO_RawOut[#Index] := IOData.AO_RawOut[#Index];
       IOData.AO_Valid[#Index] := #AO_Valid[#Index];
    END_FOR;
 
-   IOData.SR40_AO_UpdatePermit := TRUE;
-   IOData.Local_AO_UpdatePermit := TRUE;
-   IOData.AO_AllUpdatePermit := TRUE;
+   Local_AO_UpdatePermit := #AO_Valid[0] AND #AO_Valid[1] AND #AO_Valid[2] AND #AO_Valid[3];
+   SR40_AO_UpdatePermit := #AO_Valid[4] AND #AO_Valid[5] AND #AO_Valid[6];
+   AO_UpdatePermit := Local_AO_UpdatePermit AND SR40_AO_UpdatePermit;
+   IOData.Local_AO_UpdatePermit := Local_AO_UpdatePermit;
+   IOData.SR40_AO_UpdatePermit := SR40_AO_UpdatePermit;
+   IOData.AO_AllUpdatePermit := AO_UpdatePermit;
 
    FOR #Index := 0 TO 6 DO
-      #RawSpan := INT_TO_REAL(IOData.AI_RawAt20mA[#Index] - IOData.AI_RawAt4mA[#Index]);
-      #RawValue := INT_TO_REAL(IOData.AI_RawIn[#Index] - IOData.AI_RawAt4mA[#Index]);
-      #AI_Current_mA[#Index] := 4.0 + (#RawValue * 16.0 / #RawSpan);
-      #AI_Position_pct[#Index] := #RawValue * 100.0 / #RawSpan;
-      #AI_Valid[#Index] := TRUE;
+      #RawSpan := INT_TO_REAL(IOData.AI_RawAt20mA[#Index]) - INT_TO_REAL(IOData.AI_RawAt4mA[#Index]);
+      #RawValue := INT_TO_REAL(IOData.AI_RawIn[#Index]) - INT_TO_REAL(IOData.AI_RawAt4mA[#Index]);
+      #AI_Valid[#Index] := (#RawSpan > 0.0) AND (#RawValue >= 0.0) AND (#RawValue <= #RawSpan);
+      #AI_Current_mA[#Index] := 0.0;
+      #AI_Position_pct[#Index] := 0.0;
+      IF #AI_Valid[#Index] THEN
+         #AI_Current_mA[#Index] := 4.0 + (#RawValue * 16.0 / #RawSpan);
+         #AI_Position_pct[#Index] := #RawValue * 100.0 / #RawSpan;
+      END_IF;
 
       IOData.AI_Current_mA[#Index] := #AI_Current_mA[#Index];
       IOData.AI_Position_pct[#Index] := #AI_Position_pct[#Index];
       IOData.AI_Valid[#Index] := #AI_Valid[#Index];
    END_FOR;
 
-   Local_AO_UpdatePermit := TRUE;
-   SR40_AO_UpdatePermit := TRUE;
-   AO_UpdatePermit := TRUE;
 END_FUNCTION_BLOCK
 
 // AO[0..3] maps to 1212C local outputs; AO[4..6] maps to SR40 PROFINET outputs.

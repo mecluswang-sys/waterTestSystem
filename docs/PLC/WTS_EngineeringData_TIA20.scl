@@ -123,8 +123,8 @@ VERSION : 0.1
       Data : "UDT_WTS_SensorEngineering";
    END_VAR
    VAR
-      PollPrev : BOOL;
-      SeenInvalid : BOOL;
+      PreviousToggle : BOOL;
+      ToggleInitialized : BOOL;
       SeenSample : BOOL;
       AgeTimer : TON;
    END_VAR
@@ -159,14 +159,9 @@ BEGIN
    #Data.EmptyPipeAlarm := FALSE;
    #Data.ExcitationAlarm := FALSE;
 
-   // 需要先观察到 PollOk=FALSE，再观察到 TRUE，才把成功事务认作新样本。
-   // 采集 FB 在每笔请求发起时清 PollOk，成功复制数据后再置 TRUE。
-   IF NOT #InputData.PollOk THEN
-      #SeenInvalid := TRUE;
-   END_IF;
-   #NewSample := #SeenInvalid AND
-      #InputData.PollOk AND NOT #PollPrev;
-   #PollPrev := #InputData.PollOk;
+   #NewSample := #ToggleInitialized AND #InputData.PollOk AND (#InputData.SampleToggle <> #PreviousToggle);
+   #PreviousToggle := #InputData.SampleToggle;
+   #ToggleInitialized := TRUE;
    IF #NewSample THEN
       #SeenSample := TRUE;
    END_IF;
@@ -297,7 +292,6 @@ VERSION : 0.1
    END_VAR
    VAR_TEMP
       CommandPct : REAL;
-      Permit : BOOL;
    END_VAR
 BEGIN
    #FC_WTS_RegValveEngineering.ValveIndex := INT_TO_USINT(#ValveIndex);
@@ -309,18 +303,12 @@ BEGIN
       RETURN;
    END_IF;
    #CommandPct := (#InputData.AO_Command_mA[#ValveIndex] - 4.0) * 6.25;
-   IF #ValveIndex < 4 THEN
-      #Permit := #InputData.AO_Valid[0] AND #InputData.AO_Valid[1] AND
-         #InputData.AO_Valid[2] AND #InputData.AO_Valid[3];
-   ELSE
-      #Permit := #InputData.SR40_AO_UpdatePermit;
-   END_IF;
    IF #InputData.AO_UsePercent[#ValveIndex] THEN
       #CommandPct := #InputData.AO_Command_pct[#ValveIndex];
    END_IF;
    IF (#CommandPct >= 0.0) AND (#CommandPct <= 100.0) THEN
       #FC_WTS_RegValveEngineering.Command_pct := #CommandPct;
-      #FC_WTS_RegValveEngineering.CommandValid := #Permit;
+      #FC_WTS_RegValveEngineering.CommandValid := #InputData.AO_Valid[#ValveIndex];
    END_IF;
    #FC_WTS_RegValveEngineering.PositionValid := #InputData.AI_Valid[#ValveIndex];
    IF #InputData.AI_Valid[#ValveIndex] THEN

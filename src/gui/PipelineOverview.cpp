@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QSvgRenderer>
 #include <QThread>
@@ -32,6 +33,26 @@ namespace WaterTest
 
     namespace
     {
+        QString t1PressureStatus(const unsigned char *raw)
+        {
+            switch (raw[382])
+            {
+            case 1:
+                return QStringLiteral("T1 PID待机");
+            case 2:
+                return QStringLiteral("T1 PID调节中");
+            case 3:
+            {
+                const float opening = overviewReal(raw + 240);
+                if (raw[248] && std::isfinite(opening) && opening >= 0 && opening <= 100)
+                    return QStringLiteral("T1 已锁定：保持 %1%").arg(opening, 0, 'f', 1);
+                return QStringLiteral("T1 已锁定：给定无效");
+            }
+            default:
+                return QStringLiteral("T1 PID状态未提供");
+            }
+        }
+
         QString engineeringStatus(quint8 errorCode)
         {
             switch (errorCode)
@@ -62,9 +83,12 @@ namespace WaterTest
         OverviewDevice device;
         QString reading = QStringLiteral("--");
         QString detail;
+        QString lastSensorReading;
+        QElapsedTimer lastSensorValid;
         QColor color = QColor("#6b7880");
         bool selected = false;
         bool moving = false;
+        bool pumpSymbolRunning = false;
         int motionPhase = 0;
         std::unique_ptr<QSvgRenderer> symbol;
         std::function<void()> activated;
@@ -120,7 +144,11 @@ namespace WaterTest
             setData(0, QString::fromStdString(device.key));
             setToolTip(displayName());
         }
-        QRectF boundingRect() const override { return {-46, -76, 92, 150}; }
+        QRectF boundingRect() const override
+        {
+            return device.kind == OverviewKind::Pump ? QRectF{-60, -76, 120, 174}
+                                                     : QRectF{-46, -76, 92, 150};
+        }
         void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
         {
             painter->setRenderHint(QPainter::Antialiasing);
@@ -132,7 +160,8 @@ namespace WaterTest
             }
             painter->setPen(QColor("#233c42"));
             painter->setFont(QFont("Microsoft YaHei UI", 11, QFont::DemiBold));
-            painter->drawText(QRectF(-46, -73, 92, 26), Qt::AlignCenter, displayName());
+            const auto itemRect = boundingRect();
+            painter->drawText(QRectF(itemRect.left(), -73, itemRect.width(), 26), Qt::AlignCenter, displayName());
             if (symbol && symbol->isValid())
             {
                 painter->save();
@@ -160,10 +189,10 @@ namespace WaterTest
                 painter->drawArc(QRectF(-36, -44, 72, 54), motionPhase * 16, 110 * 16);
             }
             painter->setPen(color);
-            painter->setFont(QFont("Microsoft YaHei UI", 11, QFont::DemiBold));
-            painter->drawText(QRectF(-46, 12, 92, 24), Qt::AlignCenter, reading);
-            painter->setFont(QFont("Microsoft YaHei UI", 9));
-            painter->drawText(QRectF(-46, 39, 92, 30), Qt::AlignHCenter | Qt::TextWordWrap, detail);
+            painter->setFont(QFont("Microsoft YaHei UI", device.kind == OverviewKind::Pump ? 9 : 11, QFont::DemiBold));
+            painter->drawText(QRectF(itemRect.left(), 12, itemRect.width(), 24), Qt::AlignCenter, reading);
+            painter->setFont(QFont("Microsoft YaHei UI", device.kind == OverviewKind::Pump ? 8 : 9));
+            painter->drawText(QRectF(itemRect.left(), 39, itemRect.width(), device.kind == OverviewKind::Pump ? 48 : 30), Qt::AlignHCenter | Qt::TextWordWrap, detail);
         }
         void mousePressEvent(QGraphicsSceneMouseEvent *event) override
         {
@@ -208,7 +237,6 @@ namespace WaterTest
         std::map<int, QGraphicsLineItem *> branchFlowLines;
         std::array<QGraphicsLineItem *, 2> pumpFlowLines{};
         QGraphicsLineItem *sharedPumpLine = nullptr;
-        std::array<QGraphicsLineItem *, 2> sharedSourceLines{};
         std::array<QGraphicsLineItem *, 3> commonFlowLines{};
         OverviewItem *selected = nullptr;
         QLabel *selection;
@@ -219,6 +247,10 @@ namespace WaterTest
         QLabel *plcStatus;
         QString lastDiagnostic;
         QDoubleSpinBox *setpoint;
+        QLabel *frequencyTargetLabel;
+        QLabel *pressureTargetLabel;
+        QDoubleSpinBox *pressureTarget;
+        QPushButton *pressureControl;
         QPushButton *open;
         QPushButton *close;
         QPushButton *stop;
@@ -227,6 +259,9 @@ namespace WaterTest
         QByteArray data;
         bool ready = false;
         QElapsedTimer received;
+        bool pumpAutoDraft = false;
+        bool pumpModePending = false;
+        bool pressureDraftEdited = false;
 
         explicit Impl(PipelineOverview *widget) : owner(widget), worker(new OverviewWorker) {}
         ~Impl()
@@ -263,6 +298,11 @@ namespace WaterTest
                                             ? overviewReal(raw + 354 + (item->device.number - 1) * 4)
                                             : 0.0f;
                     setpoint->setValue(std::isfinite(value) ? std::clamp<double>(value, 0.0, 50.0) : 0.0);
+                    if (item->device.number == 2 && data.size() == OverviewBufferSize)
+                    {
+                        pumpAutoDraft = raw[371] != 0;
+                        pumpModePending = false;
+                    }
                 }
                 else
                 {
@@ -358,8 +398,6 @@ namespace WaterTest
                 for (auto *pipe : pumpFlowLines)
                     setPipeState(pipe, OverviewFlowState::Unknown, phase);
                 setPipeState(sharedPumpLine, OverviewFlowState::Unknown, phase);
-                for (auto *pipe : sharedSourceLines)
-                    setPipeState(pipe, OverviewFlowState::Unknown, phase);
                 for (const auto &entry : branchFlowLines)
                     setPipeState(entry.second, OverviewFlowState::Unknown, phase);
                 for (auto *pipe : commonFlowLines)
@@ -395,8 +433,6 @@ namespace WaterTest
             for (auto *pipe : commonFlowLines)
                 setPipeState(pipe, commonState, phase);
             setPipeState(sharedPumpLine, commonState, phase);
-            for (auto *pipe : sharedSourceLines)
-                setPipeState(pipe, commonState, phase);
         }
 
         void title(const QString &text, double horizontal, double vertical, int filterGroup = 1)
@@ -410,31 +446,25 @@ namespace WaterTest
         void draw()
         {
             scene->setBackgroundBrush(QColor("#f5f8f8"));
-            const std::array<OverviewDevice, 4> first = {{{"S1", "S1", OverviewKind::BallValve, 1},
-                                                          {"Pump1", "小泵", OverviewKind::Pump, 1},
-                                                          {"P1", "P1", OverviewKind::Pressure, 1},
-                                                          {"S2", "S2", OverviewKind::BallValve, 2}}};
-            const std::array<OverviewDevice, 4> second = {{{"S3", "S3", OverviewKind::BallValve, 3},
-                                                           {"Pump2", "大泵", OverviewKind::Pump, 2},
-                                                           {"P2", "P2", OverviewKind::Pressure, 2},
-                                                           {"S4", "S4", OverviewKind::BallValve, 4}}};
-            add({"WaterSource", "共用水源", OverviewKind::Tank, 1}, 740, 190);
-            for (int index = 0; index < 4; ++index)
-            {
-                add(first[index], 540 - index * 120, 110);
-                add(second[index], 540 - index * 120, 270);
-            }
-            pumpFlowLines[0] = line(90, 110, 672, 110);
-            pumpFlowLines[1] = line(90, 270, 672, 270);
-            sharedSourceLines[0] = line(672, 110, 672, 270);
-            sharedSourceLines[1] = line(672, 190, 694, 190);
-            sharedPumpLine = line(90, 110, 90, 900);
-            title(QStringLiteral("←"), 592, 82);
-            title(QStringLiteral("←"), 592, 242);
+            add({"S4", "S4", OverviewKind::BallValve, 4}, 420, 110);
+            add({"P2", "P2", OverviewKind::Pressure, 2}, 520, 110);
+            add({"S3", "S3", OverviewKind::BallValve, 3}, 620, 110);
+            add({"Pump2", "大泵", OverviewKind::Pump, 2}, 740, 110);
+
+            add({"S2", "S2", OverviewKind::BallValve, 2}, 310, 270);
+            add({"P1", "P1", OverviewKind::Pressure, 1}, 830, 270);
+            add({"S1", "S1", OverviewKind::BallValve, 1}, 950, 270);
+            add({"Pump1", "小泵", OverviewKind::Pump, 1}, 1140, 270);
+
+            pumpFlowLines[1] = line(60, 110, 790, 110);
+            pumpFlowLines[0] = line(60, 270, 1190, 270);
+            sharedPumpLine = line(60, 110, 60, 900);
+            title(QStringLiteral("←"), 100, 72);
+            title(QStringLiteral("←"), 100, 232);
             add({"P3", "P3", OverviewKind::Pressure, 3}, 170, 900);
             add({"S5", "S5", OverviewKind::BallValve, 5}, 325, 900);
             add({"T1", "T1", OverviewKind::Regulator, 1}, 485, 900);
-            commonFlowLines[0] = line(90, 900, 250, 900);
+            commonFlowLines[0] = line(60, 900, 250, 900);
             commonFlowLines[1] = line(250, 900, 400, 900);
             commonFlowLines[2] = line(400, 900, 570, 900);
             title(QStringLiteral("→"), 574, 912);
@@ -444,18 +474,18 @@ namespace WaterTest
                 const int branch = rowBranches[row];
                 const double vertical = 420 + row * 160;
                 const int filterGroup = branch + 2;
-                title(QString("DN%1").arg(std::array<int, 3>{25, 50, 100}[branch]), 20, vertical - 105, filterGroup);
+                title(QString("DN%1").arg(std::array<int, 3>{25, 50, 100}[branch]), 80, vertical - 65, filterGroup);
                 const auto devices = overviewBranch(branch);
-                branchFlowLines[std::array<int, 3>{25, 50, 100}[branch]] = line(90, vertical, 1290, vertical, filterGroup);
+                branchFlowLines[std::array<int, 3>{25, 50, 100}[branch]] = line(60, vertical, 1660, vertical, filterGroup);
                 for (std::size_t index = 0; index < devices.size(); ++index)
-                    add(devices[index], 180 + index * 78, vertical, filterGroup);
-                auto *junction = scene->addEllipse(82, vertical - 8, 16, 16,
+                    add(devices[index], 180 + index * 104, vertical, filterGroup);
+                auto *junction = scene->addEllipse(52, vertical - 8, 16, 16,
                                                    QPen(QColor("#4d8995"), 2), QBrush(QColor("#d9ecee")));
                 junction->setData(1, filterGroup);
                 junction->setZValue(1);
-                title(QStringLiteral("→"), 1294, vertical + 12, filterGroup);
+                title(QStringLiteral("→"), 1594, vertical + 12, filterGroup);
             }
-            scene->setSceneRect(0, 0, 1340, 1040);
+            scene->setSceneRect(0, 0, 1640, 1040);
         }
 
         void updateImage(const QByteArray &bytes, bool commandReady)
@@ -470,6 +500,11 @@ namespace WaterTest
             {
                 auto *item = entry.second;
                 const auto &device = item->device;
+                if (data.size() != OverviewBufferSize)
+                {
+                    item->lastSensorReading.clear();
+                    item->lastSensorValid.invalidate();
+                }
                 item->reading = "--";
                 item->color = QColor("#6b7880");
                 item->detail = QStringLiteral("状态未知");
@@ -492,21 +527,40 @@ namespace WaterTest
                                 const quint8 stateBits = raw[352 + pumpIndex];
                                 const bool running = (stateBits & 0x01u) != 0;
                                 const float frequency = overviewReal(raw + 354 + pumpIndex * 4);
-                                if (std::isfinite(frequency) && frequency >= 0.0f && frequency <= 50.0f)
+                                const bool automatic = device.number == 2 &&
+                                                       (pumpModePending ? pumpAutoDraft : raw[371] != 0);
+                                if (automatic)
+                                {
+                                    item->detail = t1PressureStatus(raw);
+                                    const int pressureIndex = raw[16 + 2 * 8 + 4] ? 2 : raw[16 + 1 * 8 + 4] ? 1
+                                                                                                            : -1;
+                                    if (pressureIndex >= 0)
+                                    {
+                                        const float pressure = overviewReal(raw + 16 + pressureIndex * 8);
+                                        if (std::isfinite(pressure) && pressure >= 0.0f)
+                                        {
+                                            item->reading = QString::number(pressure, 'f', 2) + QStringLiteral(" kgf/cm²");
+                                        }
+                                    }
+                                    item->color = running ? QColor("#16845b") : QColor("#84939a");
+                                }
+                                else if (std::isfinite(frequency) && frequency >= 0.0f && frequency <= 50.0f)
                                 {
                                     item->reading = QString::number(frequency, 'f', 1) + QStringLiteral(" Hz");
                                     item->color = running ? QColor("#16845b") : QColor("#84939a");
                                 }
-                                item->detail = running ? QStringLiteral("运行") : QStringLiteral("停止");
+                                if (!automatic)
+                                    item->detail = running ? QStringLiteral("手动运行") : QStringLiteral("手动停止");
+                                item->color = running ? QColor("#16845b") : QColor("#84939a");
                             }
                             else
                             {
                                 item->detail = QStringLiteral("泵 I/O 映射未确认");
                             }
-                            if (item->symbol && item->symbol->isValid() && (raw[362] & (1 << pumpIndex)) != 0)
-                                item->symbol->load((raw[352 + pumpIndex] & 0x01u)
-                                                       ? QStringLiteral(":/hmi/pump-open.svg")
-                                                       : QStringLiteral(":/hmi/pump-close.svg"));
+                            const bool runningFeedback = (raw[352 + pumpIndex] & 0x01u) != 0;
+                            if ((raw[362] & (1 << pumpIndex)) && item->symbol && item->pumpSymbolRunning != runningFeedback &&
+                                item->symbol->load(runningFeedback ? QStringLiteral(":/hmi/pump-open.svg") : QStringLiteral(":/hmi/pump-close.svg")))
+                                item->pumpSymbolRunning = runningFeedback;
                         }
                         else
                         {
@@ -568,6 +622,19 @@ namespace WaterTest
                         {
                             item->reading = QString::number(value, 'f', device.kind == OverviewKind::Temperature ? 1 : 3);
                             item->color = QColor("#146b7d");
+                            item->lastSensorReading = item->reading;
+                            item->lastSensorValid.restart();
+                        }
+                        else if (!raw[offset + 4] && raw[offset + 5] == 2 &&
+                                 item->lastSensorValid.isValid() && item->lastSensorValid.elapsed() < 5000)
+                        {
+                            item->reading = item->lastSensorReading;
+                            item->detail = unit + QStringLiteral(" / 上次数值，采集无效");
+                        }
+                        else
+                        {
+                            item->lastSensorReading.clear();
+                            item->lastSensorValid.invalidate();
                         }
                     }
                 }
@@ -587,6 +654,9 @@ namespace WaterTest
                 return;
             }
             const auto &device = selected->device;
+            const bool bench = device.kind == OverviewKind::Bench && overviewBenchStatusOffset(device.number) >= 0;
+            const bool largePump = device.kind == OverviewKind::Pump && device.number == 2;
+            pressureControl->setVisible(largePump);
             selection->setText(selected->displayName());
             feedback->setText(selected->reading + "\n" + selected->detail);
             const int group = overviewGroup(device.kind, device.number);
@@ -600,14 +670,52 @@ namespace WaterTest
                                        (static_cast<unsigned char>(data[2]) & (1 << group));
             const bool requestIdle = snapshotFresh && raw[405] == 0 &&
                                      overviewUInt(raw + 392, 4) == overviewUInt(raw + 400, 4);
+            const bool benchAvailable = bench && snapshotFresh && overviewBenchInterfaceAvailable(raw, device.number);
             const bool available = group >= 0 && pumpMappingValid && snapshotFresh &&
                                    ready && permitGranted && requestIdle;
+            const bool plcAutomatic = largePump && snapshotFresh && raw[371] != 0;
+            if (pumpModePending && plcAutomatic == pumpAutoDraft)
+                pumpModePending = false;
+            const bool automatic = largePump && (pumpModePending ? pumpAutoDraft : plcAutomatic);
+            pressureControl->blockSignals(true);
+            pressureControl->setChecked(automatic);
+            pressureControl->blockSignals(false);
+            pressureControl->setEnabled(available);
+            const auto updateButtonText = [](QPushButton *button, const QString &text)
+            {
+                if (button->text() != text)
+                    button->setText(text);
+            };
+            updateButtonText(pressureControl, !automatic                         ? QStringLiteral("当前选择：手动频率")
+                                              : pumpModePending && !plcAutomatic ? QStringLiteral("压力自动：待应用目标")
+                                              : snapshotFresh                    ? t1PressureStatus(raw)
+                                                                                 : QStringLiteral("T1 PID状态未知"));
+            pressureTargetLabel->setVisible(largePump && automatic);
+            pressureTarget->setVisible(largePump && automatic);
+            frequencyTargetLabel->setVisible(largePump && !automatic);
+            if (automatic && snapshotFresh)
+            {
+                const float target = overviewReal(raw + 372);
+                if (!pumpModePending && std::isfinite(target) && std::abs(target - pressureTarget->value()) < 0.0001)
+                    pressureDraftEdited = false;
+                if (!pumpModePending && !pressureDraftEdited && std::isfinite(target) && !pressureTarget->hasFocus())
+                {
+                    const QSignalBlocker blocker(pressureTarget);
+                    pressureTarget->setValue(std::clamp<double>(target, 0.0, 25.0));
+                }
+            }
+            if (bench)
+                feedback->setText(benchAvailable ? (raw[overviewBenchStatusOffset(device.number)] ? QStringLiteral("输出命令：打开")
+                                                                                                  : QStringLiteral("输出命令：关闭"))
+                                                 : QStringLiteral("输出命令：未知"));
             setpoint->setEnabled((available && (device.kind == OverviewKind::Regulator || pump)) ||
                                  setpoint->hasFocus());
             if (!snapshotFresh)
                 permission->setText(QStringLiteral("PLC 快照无效或已超时，控制已禁用"));
             else if (!pumpMappingValid)
                 permission->setText(QStringLiteral("泵 I/O 映射未确认，泵控制已禁用"));
+            else if (bench && !benchAvailable)
+                permission->setText(QStringLiteral("夹装台输出待接入"));
             else if (group < 0)
                 permission->setText(QStringLiteral("只读设备"));
             else if (!permitGranted)
@@ -618,21 +726,23 @@ namespace WaterTest
                 permission->setText(QStringLiteral("PLC 已授权 PC 手动操作"));
             const bool ball = device.kind == OverviewKind::BallValve;
             const bool air = device.kind == OverviewKind::AirValve;
-            open->setVisible(ball || air || pump);
-            close->setVisible(ball || air || pump);
-            open->setText(pump ? QStringLiteral("启动") : QStringLiteral("打开"));
-            close->setText(pump ? QStringLiteral("停止") : QStringLiteral("关闭"));
+            open->setVisible(ball || air || pump || bench);
+            close->setVisible(ball || air || pump || bench);
+            updateButtonText(open, pump ? QStringLiteral("启动") : QStringLiteral("打开"));
+            updateButtonText(close, pump ? QStringLiteral("停止") : QStringLiteral("关闭"));
             stop->setVisible(ball);
             reset->setVisible(ball);
             apply->setVisible(device.kind == OverviewKind::Regulator || pump);
-            apply->setText(pump ? QStringLiteral("设定频率") : QStringLiteral("应用开度"));
-            setpoint->setVisible(device.kind == OverviewKind::Regulator || pump);
+            updateButtonText(apply, pump ? (largePump && automatic ? QStringLiteral("应用目标压力") : QStringLiteral("设定频率"))
+                                         : QStringLiteral("应用开度"));
+            setpoint->setVisible(device.kind == OverviewKind::Regulator || (pump && !(largePump && automatic)));
             const bool moving = available && ball && raw[336 + device.number - 1] != 0;
-            open->setEnabled(available && (ball ? !moving : air || pump));
-            close->setEnabled(available && (ball ? !moving : air || pump));
+            open->setEnabled(available && (ball ? !moving : air || pump || benchAvailable));
+            close->setEnabled(available && (ball ? !moving : air || pump || benchAvailable));
             reset->setEnabled(available && ball && !moving);
             stop->setEnabled(available && ball);
-            apply->setEnabled(available && !ball && !air);
+            apply->setEnabled(available && (device.kind == OverviewKind::Regulator || pump) &&
+                              (!automatic || overviewCommandValid(8, 2, pressureTarget->value())));
         }
 
         void submit(int operation, double value)
@@ -692,6 +802,11 @@ namespace WaterTest
         impl.draw();
         impl.view->focusRect = impl.scene->sceneRect();
         body->addWidget(impl.view, 1);
+        auto *verticalDivider = new QFrame;
+        verticalDivider->setObjectName("overviewVerticalDivider");
+        verticalDivider->setFixedWidth(2);
+        verticalDivider->setStyleSheet("background: #9aafb2;");
+        body->addWidget(verticalDivider);
         auto *rightPane = new QWidget;
         rightPane->setObjectName("overviewRightPane");
         rightPane->setFixedWidth(292);
@@ -721,7 +836,12 @@ namespace WaterTest
             "QPushButton#deviceCloseButton:enabled { background: #b64b3d; color: white; border-color: #94392f; }"
             "QPushButton#deviceStopButton:enabled { background: #d9972f; color: #211b11; border-color: #ad7521; }"
             "QPushButton#confirmUncertainResult:enabled { background: #f1ce7c; color: #302614; border-color: #ad7521; }");
-        auto *side = new QVBoxLayout(sidebar);
+        auto *sidebarLayout = new QVBoxLayout(sidebar);
+        sidebarLayout->setContentsMargins(0, 0, 0, 0);
+        sidebarLayout->setSpacing(0);
+        auto *deviceControls = new QWidget;
+        deviceControls->setObjectName("overviewDeviceControls");
+        auto *side = new QVBoxLayout(deviceControls);
         side->setContentsMargins(10, 4, 2, 4);
         auto &config = ConfigManager::getInstance();
         const QString plcAddress = QString::fromStdString(config.getString("plc.ip", "192.168.33.1"));
@@ -759,6 +879,26 @@ namespace WaterTest
             button->hide();
         }
         impl.setpoint->hide();
+        impl.pressureControl = new QPushButton(QStringLiteral("手动模式"));
+        impl.pressureControl->setObjectName("pumpControlMode");
+        impl.pressureControl->setCheckable(true);
+        side->addWidget(impl.pressureControl);
+        impl.pressureControl->hide();
+        impl.frequencyTargetLabel = new QLabel(QStringLiteral("手动频率"));
+        side->addWidget(impl.frequencyTargetLabel);
+        impl.frequencyTargetLabel->hide();
+        side->addWidget(impl.setpoint);
+        impl.pressureTargetLabel = new QLabel(QStringLiteral("自动目标压力（kgf/cm²）"));
+        side->addWidget(impl.pressureTargetLabel);
+        impl.pressureTargetLabel->hide();
+        impl.pressureTarget = new QDoubleSpinBox;
+        impl.pressureTarget->setObjectName("pressureTargetDraft");
+        impl.pressureTarget->setRange(0.0, 25.0);
+        impl.pressureTarget->setDecimals(2);
+        impl.pressureTarget->setSingleStep(0.1);
+        impl.pressureTargetLabel->setBuddy(impl.pressureTarget);
+        side->addWidget(impl.pressureTarget);
+        impl.pressureTarget->hide();
         side->addSpacing(18);
         impl.result = new QLabel(QStringLiteral("尚无操作请求"));
         impl.result->setWordWrap(true);
@@ -768,9 +908,25 @@ namespace WaterTest
         confirmResult->hide();
         side->addWidget(confirmResult);
         side->addStretch();
-        auto *notice = new QLabel(QStringLiteral("小泵：AO2 / Q0.0 / I0.0\n大泵：AO1 / Q0.1 / I0.1"));
-        notice->setWordWrap(true);
-        side->addWidget(notice);
+        sidebarLayout->addWidget(deviceControls, 3);
+        auto *horizontalDivider = new QFrame;
+        horizontalDivider->setObjectName("overviewHorizontalDivider");
+        horizontalDivider->setFixedHeight(2);
+        horizontalDivider->setStyleSheet("background: #9aafb2;");
+        sidebarLayout->addWidget(horizontalDivider);
+        auto *automationPanel = new QWidget;
+        automationPanel->setObjectName("overviewAutomationPanel");
+        automationPanel->setMinimumHeight(100);
+        auto *automationLayout = new QVBoxLayout(automationPanel);
+        automationLayout->setContentsMargins(10, 12, 2, 4);
+        auto *automationHeading = new QLabel(QStringLiteral("自动化测试"));
+        automationHeading->setFont(QFont("Microsoft YaHei UI", 14, QFont::DemiBold));
+        automationLayout->addWidget(automationHeading);
+        automationLayout->addStretch();
+        sidebarLayout->addWidget(automationPanel, 1);
+        // auto *notice = new QLabel(QStringLiteral("小泵：AO2 / Q0.0 / I0.0\n大泵：AO1 / Q0.1 / I0.1"));
+        // notice->setWordWrap(true);
+        // side->addWidget(notice);
         rightPaneLayout->addWidget(sidebar, 1);
         body->addWidget(rightPane);
         layout->addLayout(body, 1);
@@ -806,6 +962,8 @@ namespace WaterTest
                 {
         if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Pump)
             m_impl->submit(4, 1);
+        else if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Bench)
+            m_impl->submit(7, 1);
         else if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::AirValve)
             m_impl->submit(6, 1);
          else m_impl->submit(1, 1); });
@@ -813,6 +971,8 @@ namespace WaterTest
                 {
         if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Pump)
             m_impl->submit(4, 0);
+        else if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Bench)
+            m_impl->submit(7, 0);
         else if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::AirValve)
             m_impl->submit(6, 0);
          else m_impl->submit(1, 2); });
@@ -822,16 +982,49 @@ namespace WaterTest
                 { m_impl->submit(2, 0); });
         connect(impl.apply, &QPushButton::clicked, this, [this]
                 {
-        if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Pump)
-            m_impl->submit(5, m_impl->setpoint->value());
-        else m_impl->submit(3, m_impl->setpoint->value()); });
+        if (m_impl->selected && m_impl->selected->device.kind == OverviewKind::Pump &&
+            m_impl->data.size() == OverviewBufferSize)
+        {
+            const auto *raw = reinterpret_cast<const unsigned char *>(m_impl->data.constData());
+            const bool automatic = m_impl->selected->device.number == 2 &&
+                                   (m_impl->pumpModePending ? m_impl->pumpAutoDraft : raw[371] != 0);
+            m_impl->submit(automatic ? 8 : 5,
+                           automatic ? m_impl->pressureTarget->value() : m_impl->setpoint->value());
+        }
+         else m_impl->submit(3, m_impl->setpoint->value()); });
+        connect(impl.pressureControl, &QPushButton::toggled, this, [this](bool automatic)
+                {
+        if (!m_impl->selected || m_impl->selected->device.kind != OverviewKind::Pump ||
+            m_impl->selected->device.number != 2 || m_impl->data.size() != OverviewBufferSize)
+            return;
+        const auto *raw = reinterpret_cast<const unsigned char *>(m_impl->data.constData());
+        m_impl->pumpAutoDraft = automatic;
+        m_impl->pumpModePending = (raw[371] != 0) != automatic;
+        m_impl->pressureDraftEdited = false;
+        if (automatic && m_impl->pumpModePending)
+        {
+            const QSignalBlocker blocker(m_impl->pressureTarget);
+            m_impl->pressureTarget->setValue(0.0);
+        }
+        m_impl->refreshControls();
+        if (automatic && m_impl->pumpModePending)
+        {
+            m_impl->pressureTarget->setFocus();
+            m_impl->pressureTarget->selectAll();
+        }
+        if (!automatic && m_impl->pumpModePending)
+            m_impl->submit(5, m_impl->setpoint->value()); });
+        connect(impl.pressureTarget, &QDoubleSpinBox::valueChanged, this, [this]
+                {
+            m_impl->pressureDraftEdited = true;
+            m_impl->refreshControls(); });
         connect(filter, &QComboBox::currentIndexChanged, this, [this](int index)
                 {
         auto *view = m_impl->view;
         const int row = index == 2 ? 2 : index == 3 ? 1 : 0;
         view->focusRect = index == 0 ? m_impl->scene->sceneRect() :
-            index == 1 ? QRectF(0, 0, 720, 1000) :
-            QRectF(0, 300 + row * 160, 1340, 240);
+            index == 1 ? QRectF(0, 0, 1220, 1000) :
+            QRectF(0, 300 + row * 160, 1640, 240);
         for (auto *item : m_impl->scene->items())
             item->setVisible(index == 0 || item->data(1).toInt() == index);
         view->setSceneRect(view->focusRect);
@@ -880,6 +1073,12 @@ namespace WaterTest
     void PipelineOverview::testUpdateImage(const QByteArray &data, bool ready)
     {
         m_impl->updateImage(data, ready);
+    }
+
+    QString PipelineOverview::testSensorDisplay(const std::string &key) const
+    {
+        const auto item = m_impl->items.find(key);
+        return item == m_impl->items.end() ? QString() : item->second->reading + "|" + item->second->detail;
     }
 #endif
 

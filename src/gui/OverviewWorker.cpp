@@ -191,19 +191,11 @@ namespace WaterTest
     bool OverviewWorker::readSnapshot()
     {
         transportFailure = false;
-        std::array<unsigned char, 4> before{}, after{};
+        std::array<unsigned char, 4> after{};
         QByteArray bytes(OverviewBufferSize, 0);
         QString lastValidationFailure = QStringLiteral("无有效读取结果");
         for (int attempt = 0; attempt < 3; ++attempt)
         {
-            if (client.readDB(db, 4, 4, before.data()) != S7PLCClient::Result::SUCCESS)
-            {
-                transportFailure = true;
-                snapshotDiagnostic = QStringLiteral("读取 PLC DB%1 偏移 4 长度 4 失败：%2")
-                                         .arg(db)
-                                         .arg(QString::fromStdString(client.getLastError()));
-                return false;
-            }
             if (client.readDB(db, 0, bytes.size(), bytes.data()) != S7PLCClient::Result::SUCCESS)
             {
                 transportFailure = true;
@@ -224,7 +216,6 @@ namespace WaterTest
 
             const auto *raw = reinterpret_cast<const unsigned char *>(bytes.constData());
             const uint32_t version = overviewUInt(raw, 2);
-            const uint32_t beforeRevision = overviewUInt(before.data(), 4);
             const uint32_t headerRevision = overviewUInt(raw + 4, 4);
             const uint32_t tailRevision = overviewUInt(raw + 508, 4);
             const uint32_t revision = overviewUInt(after.data(), 4);
@@ -235,13 +226,6 @@ namespace WaterTest
                                          .arg(db)
                                          .arg(version);
                 return false;
-            }
-            if (beforeRevision != revision)
-            {
-                lastValidationFailure = QStringLiteral("读取期间序号变化，前读=%1、后读=%2")
-                                            .arg(beforeRevision)
-                                            .arg(revision);
-                continue;
             }
             if (revision & 1u)
             {
@@ -262,7 +246,7 @@ namespace WaterTest
                                             .arg(revision);
                 continue;
             }
-            if (!overviewSnapshotValid(raw, bytes.size(), beforeRevision, revision))
+            if (!overviewSnapshotValid(raw, bytes.size(), headerRevision, revision))
             {
                 lastValidationFailure = QStringLiteral("DB%1 的快照布局校验失败，序号=%2").arg(db).arg(revision);
                 continue;
@@ -311,8 +295,15 @@ namespace WaterTest
     {
         if (!readSnapshot())
         {
-            snapshot.clear();
-            emit image({}, false);
+            if (transportFailure)
+            {
+                snapshot.clear();
+                emit image({}, false);
+            }
+            else if (!snapshot.isEmpty())
+            {
+                emit image(snapshot, false);
+            }
             emit state(true, snapshotDiagnostic);
             if (pending)
             {
@@ -374,11 +365,13 @@ namespace WaterTest
         }
         const auto *raw = reinterpret_cast<const unsigned char *>(snapshot.constData());
         const auto kind = operation == 3 ? OverviewKind::Regulator : operation == 6 ? OverviewKind::AirValve
-                                                                                    : ((operation == 4 || operation == 5) ? OverviewKind::Pump : OverviewKind::BallValve);
+                                                                 : operation == 7   ? OverviewKind::Bench
+                                                                                    : ((operation == 4 || operation == 5 || operation == 8) ? OverviewKind::Pump : OverviewKind::BallValve);
         const int group = overviewGroup(kind, device);
         const bool pumpMappingReady = kind != OverviewKind::Pump ||
                                       ((raw[362] & (1u << (device - 1))) != 0);
         if (group < 0 || !pumpMappingReady || !(raw[2] & (1 << group)) || raw[405] != 0 ||
+            (operation == 7 && !overviewBenchInterfaceAvailable(raw, device)) ||
             overviewUInt(raw + 392, 4) != overviewUInt(raw + 400, 4))
         {
             emit result(QStringLiteral("未发送：PLC 未授予该分区 PC 控制权，或上次请求尚未完成"));
