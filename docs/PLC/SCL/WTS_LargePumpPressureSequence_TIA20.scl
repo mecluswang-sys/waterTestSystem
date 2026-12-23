@@ -1,0 +1,180 @@
+FUNCTION_BLOCK "FB_WTS_LargePumpPressureSequence"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Start : Bool;
+      SmallPump : Bool;
+      Stop : Bool;
+      Reset : Bool;
+      PressureValid : Bool;
+      TargetPressure : Real;
+      PrepareTimeout : Time;
+      PumpStartTimeout : Time;
+      Feedback : "UDT_WTS_SR40_ValveFeedback";
+      ValveControl : "UDT_WTS_SR40_ValveControl";
+      T1PositionValid : Bool;
+      T1Position_pct : Real;
+      FrequencyAppliedValid : Bool;
+      FrequencyApplied_mA : Real;
+      FrequencyWriteFault : Bool;
+      PumpRunning : Bool;
+      PIDParametersConfirmed : Bool;
+      PIDActive : Bool;
+      PIDOutputValid : Bool;
+      PIDLocked : Bool;
+   END_VAR
+   VAR_OUTPUT
+      ValveRequest : Array[1..15] of USInt;
+      ValveNotReady : Array[1..15] of Bool;
+      T1NotReady : Bool;
+      FrequencyRequest : Bool;
+      FrequencyHz : Real;
+      T1PresetRequest : Bool;
+      PumpRunRequest : Bool;
+      PIDEnable : Bool;
+      PIDTarget : Real;
+      Busy : Bool;
+      Ready : Bool;
+      Fault : Bool;
+      FaultCode : USInt;
+      Step : USInt;
+   END_VAR
+   VAR
+      StartEdge : R_TRIG;
+      PrepareTimer : TON;
+      StartTimer : TON;
+      PIDTakeoverDelay : TON;
+      LatchedTarget : Real;
+      LatchedFrequency : Real;
+      ValveOwned : Bool;
+      FrequencyPulse : Bool;
+   END_VAR
+   VAR_TEMP
+      Index : Int;
+      Wanted : USInt;
+      AllValvesReady : Bool;
+      T1PathReady : Bool;
+      T1PresetReady : Bool;
+      FrequencyReady : Bool;
+      MapValid : Bool;
+      MappedFrequency : Real;
+   END_VAR
+BEGIN
+   #StartEdge(CLK := #Start);
+   #PrepareTimer(IN := #Step = USINT#10, PT := #PrepareTimeout);
+   #StartTimer(IN := #Step = USINT#20, PT := #PumpStartTimeout);
+   #AllValvesReady := #Feedback.SR40Ready;
+   FOR #Index := 1 TO 15 DO
+      #ValveRequest[#Index] := USINT#0;
+      #ValveNotReady[#Index] := FALSE;
+      #Wanted := USINT#0;
+      IF (#Index = 2) OR (#Index = 6) OR (#Index = 9) OR (#Index = 12) THEN
+         #Wanted := USINT#2;
+      ELSIF (#Index = 4) OR (#Index = 5) THEN
+         #Wanted := USINT#3;
+      END_IF;
+      IF #Wanted <> USINT#0 THEN
+         #ValveNotReady[#Index] := NOT #Feedback.SR40Ready OR
+            NOT #Feedback.ValveDataValid[#Index] OR #ValveControl.Busy[#Index] OR
+            (#ValveControl.FaultCode[#Index] <> USINT#0) OR
+            (#Feedback.ValveState[#Index] <> #Wanted);
+         #AllValvesReady := #AllValvesReady AND NOT #ValveNotReady[#Index];
+      END_IF;
+   END_FOR;
+   #T1PathReady := #T1PositionValid AND (#T1Position_pct > 20.0) AND (#T1Position_pct <= 100.0);
+   #T1PresetReady := #T1PathReady;
+   #T1NotReady := NOT #T1PathReady;
+   #FrequencyRequest := FALSE;
+   #T1PresetRequest := FALSE;
+   #PumpRunRequest := FALSE;
+   #PIDEnable := FALSE;
+   #FrequencyHz := #LatchedFrequency;
+   #PIDTarget := #LatchedTarget;
+
+   IF #Stop THEN
+      #Step := USINT#0;
+   END_IF;
+   IF #Reset AND NOT #Start AND (#Step = USINT#0) THEN
+      #Fault := FALSE;
+      #FaultCode := USINT#0;
+   END_IF;
+   IF #StartEdge.Q AND NOT #Stop AND NOT #Fault AND (#Step = USINT#0) THEN
+      #MappedFrequency := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #TargetPressure, SmallPump := #SmallPump, Valid => #MapValid);
+      IF NOT #PressureValid OR NOT #PIDParametersConfirmed OR (#PrepareTimeout <= T#0ms) OR
+         (#PumpStartTimeout <= T#0ms) OR
+         NOT #MapValid OR #PumpRunning THEN
+         #Fault := TRUE;
+         #FaultCode := USINT#1;
+      ELSE
+         #LatchedTarget := #TargetPressure;
+         #LatchedFrequency := #MappedFrequency;
+         #Step := USINT#10;
+      END_IF;
+   END_IF;
+   #FrequencyReady := #FrequencyAppliedValid AND NOT #FrequencyWriteFault AND
+      (ABS(#FrequencyApplied_mA - (4.0 + #LatchedFrequency * 16.0 / 50.0)) <= 0.001);
+   IF (#Step <> USINT#0) AND (#Step < USINT#40) AND
+      (NOT #PressureValid OR NOT #PIDParametersConfirmed OR #FrequencyWriteFault) THEN
+      #Fault := TRUE;
+      #FaultCode := USINT#2;
+   END_IF;
+   IF ((#Step = USINT#20) OR (#Step = USINT#30)) AND
+      (NOT #AllValvesReady OR NOT #T1PathReady OR NOT #FrequencyReady) THEN
+      #Fault := TRUE;
+      #FaultCode := USINT#3;
+   END_IF;
+   IF (#Step = USINT#30) AND NOT #PumpRunning THEN
+      #Fault := TRUE;
+      #FaultCode := USINT#4;
+   END_IF;
+   IF (#Step = USINT#10) AND #PrepareTimer.Q THEN
+      #Fault := TRUE;
+      #FaultCode := USINT#6;
+   ELSIF (#Step = USINT#20) AND #StartTimer.Q AND NOT #PumpRunning THEN
+      #Fault := TRUE;
+      #FaultCode := USINT#7;
+   END_IF;
+   IF #Fault THEN
+      #Step := USINT#0;
+   END_IF;
+   #PIDTakeoverDelay(IN := #Step = USINT#30, PT := T#5s);
+
+   CASE #Step OF
+      USINT#10:
+         #ValveRequest[2] := USINT#2;
+         #ValveRequest[4] := USINT#1;
+         #ValveRequest[5] := USINT#1;
+         #ValveRequest[6] := USINT#2;
+         #ValveRequest[9] := USINT#2;
+         #ValveRequest[12] := USINT#2;
+         #T1PresetRequest := TRUE;
+         #FrequencyRequest := TRUE;
+         IF #AllValvesReady AND #T1PresetReady AND #FrequencyReady THEN
+            #Step := USINT#20;
+         END_IF;
+      USINT#20:
+         #PumpRunRequest := TRUE;
+         #T1PresetRequest := TRUE;
+         IF #PumpRunning THEN #Step := USINT#30; END_IF;
+      USINT#30:
+         IF #PIDTakeoverDelay.Q AND #PIDActive AND #PIDOutputValid AND #PIDLocked THEN
+            #Step := USINT#40;
+         ELSE
+            #PumpRunRequest := TRUE;
+            #T1PresetRequest := NOT #PIDTakeoverDelay.Q;
+            #PIDEnable := #PIDTakeoverDelay.Q;
+         END_IF;
+      USINT#40:
+         IF #TargetPressure <> #LatchedTarget THEN
+            #MappedFrequency := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #TargetPressure, SmallPump := #SmallPump, Valid => #MapValid);
+            IF #MapValid THEN
+               #LatchedTarget := #TargetPressure;
+               #LatchedFrequency := #MappedFrequency;
+            END_IF;
+         END_IF;
+   END_CASE;
+   #Ready := (#Step = USINT#40);
+   #Busy := (#Step <> USINT#0) AND NOT #Ready AND NOT #Fault;
+   #FrequencyHz := #LatchedFrequency;
+   #PIDTarget := #LatchedTarget;
+END_FUNCTION_BLOCK

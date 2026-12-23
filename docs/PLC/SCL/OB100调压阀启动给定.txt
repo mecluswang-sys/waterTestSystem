@@ -1,0 +1,19 @@
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[0] := 30.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[1] := 100.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[2] := 100.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[3] := 100.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[4] := 100.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[5] := 100.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[6] := 100.0;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[0] := TRUE;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[1] := TRUE;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[2] := TRUE;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[3] := TRUE;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[4] := TRUE;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[5] := TRUE;
+"DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[6] := TRUE;
+
+"DB_WTS_SR40_ValveControl".Data.Command[5] := USINT#1;
+"DB_WTS_SR40_ValveControl".Data.Command[6] := USINT#2;
+"DB_WTS_SR40_ValveControl".Data.Command[9] := USINT#2;
+"DB_WTS_SR40_ValveControl".Data.Command[12] := USINT#2;

@@ -1,0 +1,11 @@
+FUNCTION "FC_WTS_ExitValveTargetsReached" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      InletClosed : Bool;
+      IsolationClosed : Bool;
+      OutletOpen : Bool;
+   END_VAR
+BEGIN
+   #FC_WTS_ExitValveTargetsReached := #InletClosed AND #IsolationClosed AND #OutletOpen;
+END_FUNCTION

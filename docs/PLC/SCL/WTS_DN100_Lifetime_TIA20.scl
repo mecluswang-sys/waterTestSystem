@@ -1,0 +1,32 @@
+DATA_BLOCK "DB_WTS_DN100_Lifetime"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.2
+   VAR
+      StartedJob : UDINT;
+      SelectedCount : UDINT;
+      PendingJob : UDINT;
+      StartingCount : UDINT;
+      Active : BOOL;
+      LastOutputCommand : BOOL;
+      EnergizedMs : UDINT := 5000;
+      CycleIntervalMs : UDINT := 5000;
+      FlowCheckEvery : UDINT := 1000;
+      TargetOpenCount : UDINT := 200000;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_DN100_LifeCountOpen" : Void
+VERSION : 0.2
+   VAR_INPUT
+      OutputCommand : BOOL;
+      CountEnable : BOOL;
+   END_VAR
+BEGIN
+   IF "DB_WTS_DN100_Lifetime".Active AND #CountEnable AND #OutputCommand AND
+      NOT "DB_WTS_DN100_Lifetime".LastOutputCommand AND
+      ("DB_WTS_DN100_Lifetime".SelectedCount < UDINT#4294967295) THEN
+      "DB_WTS_DN100_Lifetime".SelectedCount := "DB_WTS_DN100_Lifetime".SelectedCount + UDINT#1;
+   END_IF;
+   "DB_WTS_DN100_Lifetime".LastOutputCommand := #OutputCommand;
+END_FUNCTION

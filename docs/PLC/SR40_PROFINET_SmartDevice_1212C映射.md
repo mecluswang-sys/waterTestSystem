@@ -11,7 +11,7 @@
 | SMART_DO_0..SMART_DO_5 | Byte | %QB72..%QB77 | 1212C → SR40 |
 | SMART_DI_0..SMART_DI_6 | Byte | %IB68..%IB74 | SR40 → 1212C |
 
-用户已确认模拟量 PROFINET 配置成功，可以直接写 QW64 起始的输出字。最新表采用 T0..T6 编号，分别对应旧设计 T1..T7；后三路 T4/T5/T6（旧 T5/T6/T7）明确对应 QW64/QW66/QW68，QW70 不写。给定采用独立的 `SR40_AO_RawOut[0..2]`，直接赋值给 INT 标签 `AO_0..2`，不需要 `INT_TO_WORD`，也不能使用前四路本地 `AO_RawOut`。传输原始值端点仍应与 SR40 实际配置一致。完整调用见 [AO/AI 映射](1212C调压阀AO_AI映射_TIA_V20.md)。
+用户已确认模拟量 PROFINET 配置成功，可以直接写 QW64 起始的输出字。最新表采用 T0..T6 编号，分别对应旧设计 T1..T7；后三路 T4/T5/T6（旧 T5/T6/T7）明确对应 QW64/QW66/QW68，QW70 不写。给定采用统一七路数组中的 `AO_RawOut[4..6]`，直接赋值给 INT 标签 `AO_0..2`，不需要 `INT_TO_WORD`。T4..T6 已确认使用 4 mA=`5530`、20 mA=`27648`，对应 `AO_RawAt4mA/20mA[4..6]`。完整调用见 [AO/AI 映射](1212C调压阀AO_AI映射_TIA_V20.md)。
 
 用户随后确认按物理字节打包传输：例如 `IB0` 中 bit0..7 就是 `I0.0..I0.7`，不是每阀占一个 BYTE。完整数字量对应关系如下：
 
@@ -20,27 +20,31 @@
 | SMART_DI_0 | %IB68 | IB0 | S1..S4 |
 | SMART_DI_1 | %IB69 | IB1 | S5..S8 |
 | SMART_DI_2 | %IB70 | IB2 | S9..S12 |
-| SMART_DI_3 | %IB71 | IB12 | bit0..5：S13..S15；bit6..7 不属本块 |
-| SMART_DI_4 | %IB72 | IB13 | 不属本块 |
-| SMART_DI_5 | %IB73 | IB16 | 不属本块 |
-| SMART_DI_6 | %IB74 | IB17 | 不属本块 |
+| SMART_DI_3 | %IB71 | IB12（已损坏） | 不可用于阀反馈 |
+| SMART_DI_4 | %IB72 | IB13（已损坏） | 不可用于阀反馈 |
+| SMART_DI_5 | %IB73 | IB16 | bit0..5：S13..S15；进入 `DigitalStatus[3]` |
+| SMART_DI_6 | %IB74 | IB17 | 进入 `DigitalStatus[4]`；当前阀反馈块不解码 |
 
 | 1212C 输出标签 | 1212C 地址 | SR40 物理输出 | 球阀控制 |
 | --- | --- | --- | --- |
 | SMART_DO_0 | %QB72 | QB0 | S1..S4 |
 | SMART_DO_1 | %QB73 | QB1 | S5..S8 |
 | SMART_DO_2 | %QB74 | QB12 | S9..S12 |
-| SMART_DO_3 | %QB75 | QB13 | bit0..5：S13..S15；bit6..7 不属本块 |
-| SMART_DO_4 | %QB76 | QB16 | 不属本块 |
+| SMART_DO_3 | %QB75 | QB13 | bit0..3：不可用；bit4/5：S13；bit6/7：S14 |
+| SMART_DO_4 | %QB76 | QB16 | bit0/1：S15；bit2..7 不属本块 |
 | SMART_DO_5 | %QB77 | QB17 | 不属本块 |
 
-每组四个阀按 bit0/1、bit2/3、bit4/5、bit6/7 排列，前一位为开，后一位为关。S15 对应 `SMART_DI_3` 的 bit4/5，控制对应 `SMART_DO_3` 的 bit4/5。其他点的业务用途尚未确认，不得覆盖或用作心跳。
+2026-11-25 现场确认 DN25 夹装台输出电磁阀控制触点为 SR40 物理 `Q17.4`。按上述现有字节映射，候选传输位为 1212C `SMART_DO_5`（`%QB77`）的 bit4；必须在线核对 SR40 侧对应传输位到 `Q17.4` 的复制关系及有无其他程序写该输出。此电磁阀与现有 DN25 气路阀 `Q16.2` 是不同地址，不得直接复用其命令。PC 通过操作码 7、设备号 25 设置 `DB_WTS_HMI_DN25.OutputCommand`，OB1 只修改 `SMART_DO_5` 的 bit4，不改变其余位。当前按 1=持续得电、0=断电实现，必须现场确认实际电磁阀动作方式及失电状态。该状态为 PLC 命令，不是阀位反馈；断开执行器或采用安全负载验证后才能联调。
 
-`%QW68` 与 `%IB68` 分属输出和输入地址空间，不冲突；`%QW70` 占用 Q70、Q71，与 `%QB72` 不重叠。SR40 物理字节与通信传输区本地地址仍是不同概念，不能将 `IB12` 直接当作 SR40 通信接收区。
+现场另指定 DN50 夹装台为 SR40 `Q17.5`、DN100 为 `Q17.6`。PC 操作码 7 分别使用设备号 50、100，命令分别存入 `DB_WTS_HMI_DN50.OutputCommand` 和 `DB_WTS_HMI_DN100.OutputCommand`；OB1 分别修改 `SMART_DO_5` bit5、bit6，不改变其余位。各夹装台命令与对应面板 DB 放在一起。需在线核对 SR40 的字节复制、线圈动作方式和失电状态；显示的是命令而非实测反馈。
+
+每组阀按每阀两位排列，前一位为开，后一位为关。由于 QB13 的 bit0..3 损坏，S13 改用 bit4/5，S14 使用 bit6/7，S15 跨接到 QB16 的 bit0/1。其他点的业务用途尚未确认，本块不得覆盖。
+
+SR40 的 `I12`、`I13` 输入字节已损坏；新接线分别由 `SMART_DI_5`（1212C `%IB73`）接收 `IB16`、`SMART_DI_6`（`%IB74`）接收 `IB17`。OB1 将这两字节复制到 `DigitalStatus[3]`、`[4]`；S13..S15 的开/关反馈在 `DigitalStatus[3]` 的 bit0..5。1212C 过程映像地址不变，只调整 OB1 选用的符号标签。`%QW68` 与 `%IB68` 分属输出和输入地址空间，不冲突；`%QW70` 占用 Q70、Q71，与 `%QB72` 不重叠。SR40 物理字节与通信传输区本地地址仍是不同概念。
 
 下文第 3、4.1、4.2 节中的 Q104..Q151、I128..I183、I68..I83 和 48/56/16 BYTE 布局仅作历史方案记录，不可用于当前工程。`FB_WTS_SR40_ValveFeedback` 已改为接收 `ARRAY[0..6] OF BYTE`，按前四个字节解码 S1..S15，不再读取偏移 18 的就绪位；当前调用方法见第 4.3 节。升级时重新生成 FB 和关联实例 DB，并更新旧的 56 BYTE 调用参数。
 
-用户已确认球阀驱动到开/关目标限位后，关闭该阀的开、关两路输出。正常动作不能因起始端限位仍有效就停止；双限位同时有效则按故障停输出。动作超时和 SR40 失联处置仍需现场确认；反馈解码按高电平有效实现，上线前须逐点验收。控制块与接线见第 4.4 节。SR40 模拟量下发地址已明确，本地 AO 地址不得与其混用；T5..T7 的通道顺序和传输端点仍需验收。不能将 6 BYTE 数字下发区同时用作 15 路球阀命令和三路 WORD 模拟给定。
+用户已确认球阀驱动到开/关目标限位后，关闭该阀的开、关两路输出。正常动作不能因起始端限位仍有效就停止；双限位同时有效则按故障停输出。动作超时和 SR40 失联处置仍需现场确认；反馈解码按高电平有效实现，上线前须逐点验收。控制块与接线见第 4.4 节。SR40 模拟量下发地址已明确，本地 AO 地址不得与其混用；T4..T6 的端点已确认，通道顺序和实际电流输出仍需带负载验收。不能将 6 BYTE 数字下发区同时用作 15 路球阀命令和三路 WORD 模拟给定。
 
 ## 1. 方案结论
 
@@ -66,11 +70,11 @@
 | S10 | DN50 | I2.2 | I2.3 | Q12.2 | Q12.3 |
 | S11 | DN50 | I2.4 | I2.5 | Q12.4 | Q12.5 |
 | S12 | DN100 | I2.6 | I2.7 | Q12.6 | Q12.7 |
-| S13 | DN100 | I12.0 | I12.1 | Q13.0 | Q13.1 |
-| S14 | DN100 | I12.2 | I12.3 | Q13.2 | Q13.3 |
-| S15 | DN100 | I12.4 | I12.5 | Q13.4 | Q13.5 |
+| S13 | DN100 | I16.0 | I16.1 | Q13.4 | Q13.5 |
+| S14 | DN100 | I16.2 | I16.3 | Q13.6 | Q13.7 |
+| S15 | DN100 | I16.4 | I16.5 | Q16.0 | Q16.1 |
 
-以上地址按用户提供的 SR40 点表记录，下载前仍需与 Micro/WIN SMART 当前系统块及端子接线逐点核实。输出方式已确认为驱动至目标到位后断电；输入有效电平仍须逐点验收。
+S13..S15 的反馈已从损坏的 I12 字节迁移到 I16，保持原 bit 顺序；I13 其他用途迁至 I17。下载前仍需与 Micro/WIN SMART 当前系统块及端子接线逐点核实。输出方式已确认为驱动至目标到位后断电；输入有效电平仍须逐点验收。
 
 ## 3. 历史 PROFINET 传输区布局（不适用于当前数字量映射）
 
@@ -156,7 +160,7 @@ SR40 系统块中该传输区地址显示为 `QB12...`，长度 16 BYTE；完整
 ### 3.4 SR40 应用程序处理逻辑
 
 1. 首次扫描关闭 S1..S15 的开/关 Q；清除内部目标和反馈状态。运行期间不要周期性清零来自控制器的传输区。
-2. 每扫描把 I0.0..I12.5 中表列反馈复制到输出传输区相应状态字节，开到位放 bit0、关到位放 bit1。
+2. 每扫描按第 2 节当前点表读取球阀反馈（S13..S15 使用 I16.0..I16.5），复制到输出传输区相应状态字节，开到位放 bit0、关到位放 bit1；不得再读取已损坏的 I12/I13。
 3. 新数字阀序号且有效标志为 1 时，先整体校验 15 个命令值都为 0/1/2；校验通过才复制到内部目标并更新确认序号。非法帧整体拒绝。
 4. 目标 1 时驱动开 Q 直到开到位，目标 2 时驱动关 Q 直到关到位，目标 0 时两路 Q 都关闭。同阀开关到位同时有效时置故障并关闭两路 Q；开、关输出严格互斥。
 5. 新 AO 序号且总许可为 1、掩码为 `16#07`、三路设定都在 400..2000 时，整体接受 T5..T7 给定，再按 SR40 EM AQ04 的真实量程换算输出。量程和 AO 地址必须来自 SR40 系统块/模块配置，不从 1212C 原始量程推断。
@@ -196,10 +200,8 @@ SR40 系统块中该传输区地址显示为 `QB12...`，长度 16 BYTE；完整
 "DB_WTS_SR40_ValveFeedback".DigitalStatus[0] := "SMART_DI_0";
 "DB_WTS_SR40_ValveFeedback".DigitalStatus[1] := "SMART_DI_1";
 "DB_WTS_SR40_ValveFeedback".DigitalStatus[2] := "SMART_DI_2";
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[3] := "SMART_DI_3";
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[4] := "SMART_DI_4";
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[5] := "SMART_DI_5";
-"DB_WTS_SR40_ValveFeedback".DigitalStatus[6] := "SMART_DI_6";
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[3] := "SMART_DI_5";
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[4] := "SMART_DI_6";
 
 "FB_WTS_SR40_ValveFeedback_DB"(
  DeviceHealthy := "SR40_IO_DeviceHealthy",
@@ -240,7 +242,8 @@ SR40 系统块中该传输区地址显示为 `QB12...`，长度 16 BYTE；完整
 | `Busy[1..15]` | 当前有一路动作输出 |
 | `Done[1..15]` | 本次目标已到位，保持至停止或故障；不是实时位置反馈 |
 | `FaultCode[1..15]` | 锁存故障，排除原因并复位后才能再次动作 |
-| `DigitalCommand[0..3]` | 球阀输出打包结果，仅拥有前三个字节全部位及第四字节 bit0..5 |
+| `DigitalCommand[0..4]` | 球阀及气路电磁阀输出；S15 占 `[4]` bit0/1，DN25/DN50/DN100 气路阀分别占 `[4]` bit2/3/4 |
+| `AirCommand[1..3]` | DN25、DN50、DN100 气路电磁阀命令；分别映射 SR40 `Q16.2/Q16.3/Q16.4` |
 
 故障码：`0=无故障`、`1=超时参数无效`、`2=双限位冲突`、`3=非法命令`、`4=动作中直接换向`、`5=反馈/通信无效`、`6=动作超时`。控制权撤销时，上游必须清零命令；本 FB 不再接收单阀许可。
 
@@ -258,11 +261,13 @@ SR40 系统块中该传输区地址显示为 `QB12...`，长度 16 BYTE；完整
 "SMART_DO_0" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[0];
 "SMART_DO_1" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[1];
 "SMART_DO_2" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[2];
-"SMART_DO_3" := ("SMART_DO_3" AND BYTE#16#C0) OR
-   ("DB_WTS_SR40_ValveControl".Data.DigitalCommand[3] AND BYTE#16#3F);
+"SMART_DO_3" := ("SMART_DO_3" AND BYTE#16#0F) OR
+   ("DB_WTS_SR40_ValveControl".Data.DigitalCommand[3] AND BYTE#16#F0);
+"SMART_DO_4" := ("SMART_DO_4" AND BYTE#16#E0) OR
+   ("DB_WTS_SR40_ValveControl".Data.DigitalCommand[4] AND BYTE#16#1F);
 ```
 
-不写 `SMART_DO_4/5`，不覆盖 `SMART_DO_3` 的 bit6/7。输出必须由统一的最终合成段写入，删除或迁移工程中其他对这些球阀位的驱动网络，避免后续整字节赋值覆盖本块结果。单纯生成源文件不会自动替换在线程序。
+不写 `SMART_DO_5`；保留 `SMART_DO_3` bit0..3 与 `SMART_DO_4` bit5..7。输出必须由统一的最终合成段写入，删除或迁移工程中其他对这些点的驱动网络，避免后续整字节赋值覆盖本块结果。单纯生成源文件不会自动替换在线程序。
 
 现场接入前的必要条件：
 
@@ -286,4 +291,4 @@ SR40 系统块中该传输区地址显示为 `QB12...`，长度 16 BYTE；完整
 ## 6. 资料与方案边界
 
 - 西门子资料：[S7-1500 作控制器，S7-200 SMART 作智能设备](https://www.ad.siemens.com.cn/download/materialaggregation_561.html#-561)。官方示例说明使用 PROFINET 向导选择 Smart Device 并导出 GSDML。本项目实际导入的 GSDML 已明确给出 DI/DO/AO 子模块长度 56/48/16 BYTE；SR40 系统块本地起始地址和 TIA Controller 过程映像地址仍需在各自工程中核对。
-- 旧文件 [SR40_数字阀S7_PUT_GET映射.md](SR40_数字阀S7_PUT_GET映射.md) 描述的是 PUT/GET 备选方案，不是本 PROFINET 传输区布局；选定 PROFINET 后不要同时照搬旧文件中的 VB/DB1 邮箱。
+- 旧文件 [SR40 数字阀 PUT/GET 映射](archive/legacy-io/SR40_数字阀S7_PUT_GET映射.md) 描述的是 PUT/GET 备选方案，不是本 PROFINET 传输区布局；选定 PROFINET 后不要同时照搬旧文件中的 VB/DB1 邮箱。

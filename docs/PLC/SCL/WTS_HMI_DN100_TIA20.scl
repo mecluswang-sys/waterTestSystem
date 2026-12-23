@@ -1,0 +1,263 @@
+﻿DATA_BLOCK "DB_WTS_HMI_DN100"
+// -----------------------------------------------------------------------------
+// DB_WTS_HMI_DN100
+// -----------------------------------------------------------------------------
+// 用途：
+//   DN100 阀组 HMI 接口数据块，保存 HMI 下发的命令、设定值、结果码，
+//   以及阀门状态、工程参数、SR40 就绪与气缸命令等。
+//
+// 成员说明：
+//   - Command       : HMI 命令码（0 = 空闲；1..12 = 阀门 12..14 的开/关/停/复位；
+//                     13/14 = 调节阀 5/6 百分比给定；15/16 = 输出命令开/关；
+//                     17/18 = AirCommand[3] 开/关；19..22 = 阀门 15 的开/关/停/复位）。
+//   - Setpoint_pct  : 调节阀百分比给定（0..100%），供 Command = 13/14 使用。
+//   - ResultCode    : 结果码：
+//                     0 = 成功，1 = 初始化，2 = 处理中，3 = 前置条件不满足，4 = 阀门忙。
+//   - OutputCommand : 输出命令（Command = 15/16 写入）。
+//   - SR40Ready     : SR40 就绪状态（由外部刷新）。
+//   - ValveBusy     : [1..4] 阀门忙状态。
+//   - ValveFaultCode: [1..4] 阀门故障码。
+//   - AirCommand    : 气缸命令。
+//
+// 注意：
+//   - 该 DB 为非优化访问（S7_Optimized_Access := 'FALSE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.2
+   VAR
+      Command : USINT;                              // HMI 命令码
+      Setpoint_pct : REAL;                          // 调节阀百分比给定
+      ResultCode : USINT;                           // 结果码
+      OutputCommand : BOOL;                         // 输出命令
+      SR40Ready : BOOL;                             // SR40 就绪
+      ValveBusy : ARRAY[1..4] OF BOOL;              // 阀门忙状态
+      ValveFaultCode : ARRAY[1..4] OF USINT;        // 阀门故障码
+      AirCommand : BOOL;                            // 气缸命令
+      LifeTestStartRequest : BOOL;                  // HMI 寿命测试开始脉冲
+      LifeTestAbortRequest : BOOL;                  // HMI 寿命测试中止脉冲
+      LifeTestConfirmRequest : BOOL;                // HMI 结束确认脉冲
+      LifeAwaitDecision : BOOL;                     // PC 等待继续/归零决策
+      LifeOpenCount : UDInt;                        // 当前型号累计开阀次数
+      LifeCountValid : BOOL;                        // 当前型号计数有效
+      LifeResultCode : USInt;                       // 0=就绪,1=先下发配方,2=等待PC
+   END_VAR
+BEGIN
+   OutputCommand := FALSE;
+   SR40Ready := FALSE;
+   AirCommand := FALSE;
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_HMI_DN100"
+// -----------------------------------------------------------------------------
+// FB_WTS_HMI_DN100
+// -----------------------------------------------------------------------------
+// 功能：
+//   DN100 阀组 HMI 命令解析与执行，将 HMI 命令码转换为对
+//   DB_WTS_SR40_ValveControl / DB_WTS_SR40_ValveFeedback /
+//   DB_WTS_RegValveAnalogIO 的操作，并回写 ResultCode。
+//
+// 输出：
+//   - StoppedValve : 本周期执行“停止”动作的阀门编号（0 = 未执行）。
+//
+// 命令码映射：
+//   - 0            : 空闲。
+//   - 1..12        : 阀门 12..14，每阀 4 个动作（开/关/停/复位）。
+//                    ValveIndex = 12 + (Request - 1) / 4，
+//                    Action = (Request - 1) MOD 4（0=开, 1=关, 2=停, 3=复位）。
+//   - 13/14        : 调节阀 5/6 百分比给定（写入 AO_Command_pct / AO_UsePercent）。
+//   - 15/16        : OutputCommand 开/关。
+//   - 17/18        : AirCommand[3] 开/关。
+//   - 19..22       : 阀门 15，Action = Request - 19（0=开, 1=关, 2=停, 3=复位）。
+//
+// 结果码（ResultCode）：
+//   - 0 = 成功
+//   - 1 = 初始化（首次扫描）
+//   - 2 = 处理中
+//   - 3 = 前置条件不满足（SR40 未就绪 / 数据无效 / 超时配置无效）
+//   - 4 = 阀门忙
+//
+// 处理流程：
+//   1) 首次扫描初始化 Command/ResultCode/Pending/ResetIndex，返回。
+//   2) 解析 Command 得到 ValveIndex 与 Action。
+//   3) Action = 2（停止）：立即写 Command = 0，清除同阀 Pending，返回结果 0。
+//   4) ResetIndex 非 0：撤销复位脉冲并返回（复位只保持一个扫描周期）。
+//   5) 已执行停止：本周期返回。
+//   6) Pending：检查 SR40 就绪/数据有效/超时配置/无故障后提交目标命令，
+//      结果码 0 或 3，清除 Pending 并返回。
+//   7) Command = 0：空闲返回。
+//   8) 阀门类命令：忙则结果 4；Action = 3 复位需满足前置条件；否则先写停止，
+//      再置 Pending 等待下一周期提交（禁止开/关直接换向）。
+//   9) 调节阀命令：校验 Setpoint 0..100% 与 AO 端点跨度后写入百分比给定。
+//  10) 输出/气缸命令：直接写 OutputCommand 或 AirCommand[3]。
+//  11) 末尾清除 Command。
+//
+// 注意：
+//   - 本 FB 为优化访问（S7_Optimized_Access := 'TRUE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_OUTPUT
+      StoppedValve : INT;                           // 本周期停止的阀门编号
+   END_VAR
+   VAR
+      Initialized : BOOL;                           // 首次扫描初始化完成
+      Pending : BOOL;                               // 存在待提交命令
+      PendingIndex : INT;                           // 待提交阀门编号
+      PendingTarget : USINT;                        // 待提交目标命令（1=开, 2=关）
+      ResetIndex : INT;                             // 复位脉冲保持的阀门编号
+   END_VAR
+   VAR_TEMP
+      Request : USINT;                              // 当前命令码
+      ValveIndex : INT;                             // 解析出的阀门编号
+      Action : INT;                                 // 解析出的动作（0=开,1=关,2=停,3=复位）
+      RegIndex : INT;                               // 调节阀索引
+      Setpoint : REAL;                              // 调节阀给定
+   END_VAR
+BEGIN
+   #StoppedValve := 0;
+
+   // 首次扫描：初始化 Command/ResultCode/Pending/ResetIndex
+   IF NOT #Initialized THEN
+      "DB_WTS_HMI_DN100".Command := 0;
+      "DB_WTS_HMI_DN100".ResultCode := 1;
+      #Pending := FALSE;
+      #ResetIndex := 0;
+      #Initialized := TRUE;
+      RETURN;
+   END_IF;
+
+   // 解析命令码 -> ValveIndex / Action
+   #Request := "DB_WTS_HMI_DN100".Command;
+   // 23=寿命开始、24=寿命中止、25=结束确认；可由 HMI 写按钮脉冲，
+   // 也可直接置 LifeTest*Request。AutoOB1 消费后自动清零。
+   IF #Request = USINT#23 THEN
+      "DB_WTS_HMI_DN100".LifeTestStartRequest := TRUE;
+      "DB_WTS_HMI_DN100".Command := USINT#0;
+      "DB_WTS_HMI_DN100".ResultCode := USINT#0;
+      RETURN;
+   ELSIF #Request = USINT#24 THEN
+      "DB_WTS_HMI_DN100".LifeTestAbortRequest := TRUE;
+      "DB_WTS_HMI_DN100".Command := USINT#0;
+      "DB_WTS_HMI_DN100".ResultCode := USINT#0;
+      RETURN;
+   ELSIF #Request = USINT#25 THEN
+      "DB_WTS_HMI_DN100".LifeTestConfirmRequest := TRUE;
+      "DB_WTS_HMI_DN100".Command := USINT#0;
+      "DB_WTS_HMI_DN100".ResultCode := USINT#0;
+      RETURN;
+   END_IF;
+   #ValveIndex := 0;
+   #Action := -1;
+   IF (#Request >= 1) AND (#Request <= 12) THEN
+      #ValveIndex := 12 + (USINT_TO_INT(#Request) - 1) / 4;
+      #Action := (USINT_TO_INT(#Request) - 1) MOD 4;
+   ELSIF (#Request >= 19) AND (#Request <= 22) THEN
+      #ValveIndex := 15;
+      #Action := USINT_TO_INT(#Request) - 19;
+   END_IF;
+
+   IF "DB_WTS_DN100_ManualHMI".OwnsOutputs THEN
+      #Pending := FALSE;
+      IF (#ValveIndex <> 0) OR ((#Request >= 15) AND (#Request <= 18)) THEN
+         "DB_WTS_HMI_DN100".Command := USINT#0;
+         "DB_WTS_HMI_DN100".ResultCode := USINT#3;
+         #Request := USINT#0;
+         #Action := -1;
+      END_IF;
+   END_IF;
+
+   // Action = 2：停止，立即写 Command = 0 并清除同阀 Pending
+   IF #Action = 2 THEN
+      #StoppedValve := #ValveIndex;
+      "DB_WTS_SR40_ValveControl".Data.Command[#StoppedValve] := 0;
+      IF #PendingIndex = #StoppedValve THEN
+         #Pending := FALSE;
+      END_IF;
+      "DB_WTS_HMI_DN100".Command := 0;
+      "DB_WTS_HMI_DN100".ResultCode := 0;
+   END_IF;
+
+   // 撤销复位脉冲：复位只保持一个扫描周期
+   IF #ResetIndex <> 0 THEN
+      "DB_WTS_SR40_ValveControl".Data.ResetFault[#ResetIndex] := FALSE;
+      #ResetIndex := 0;
+      RETURN;
+   END_IF;
+
+   // 本周期已执行停止：直接返回
+   IF #StoppedValve <> 0 THEN
+      RETURN;
+   END_IF;
+
+   // Pending：检查前置条件后提交目标命令
+   IF #Pending THEN
+      #Pending := FALSE;
+      IF "FC_WTS_SR40_ManualValveStatus"(ValveIndex := #PendingIndex, CheckFault := TRUE) = BYTE#0 THEN
+         "DB_WTS_SR40_ValveControl".Data.Command[#PendingIndex] := #PendingTarget;
+         "DB_WTS_HMI_DN100".ResultCode := 0;
+      ELSE
+         // 前置条件不满足：撤销命令并返回结果 3
+         "DB_WTS_SR40_ValveControl".Data.Command[#PendingIndex] := 0;
+         "DB_WTS_HMI_DN100".ResultCode := 3;
+      END_IF;
+      "DB_WTS_HMI_DN100".Command := 0;
+      RETURN;
+   END_IF;
+
+   // 空闲：无命令直接返回
+   IF #Request = 0 THEN
+      RETURN;
+   END_IF;
+
+   // 默认结果码：处理中
+   "DB_WTS_HMI_DN100".ResultCode := 2;
+
+   IF #ValveIndex <> 0 THEN
+      // 阀门类命令：忙则返回 4；复位置位脉冲；否则先停再 Pending
+      IF "DB_WTS_SR40_ValveControl".Data.Busy[#ValveIndex] THEN
+         "DB_WTS_HMI_DN100".ResultCode := 4;
+      ELSIF #Action = 3 THEN
+         // 复位：需 SR40 就绪、数据有效、超时配置有效
+         IF "FC_WTS_SR40_ManualValveStatus"(ValveIndex := #ValveIndex, CheckFault := FALSE) = BYTE#0 THEN
+            "DB_WTS_SR40_ValveControl".Data.Command[#ValveIndex] := 0;
+            "DB_WTS_SR40_ValveControl".Data.ResetFault[#ValveIndex] := TRUE;
+            #ResetIndex := #ValveIndex;
+            "DB_WTS_HMI_DN100".ResultCode := 0;
+         ELSE
+            "DB_WTS_HMI_DN100".ResultCode := 3;
+         END_IF;
+      ELSE
+         // 开/关：先写停止，再置 Pending 等待下一周期提交（禁止直接换向）
+         "DB_WTS_SR40_ValveControl".Data.Command[#ValveIndex] := 0;
+         #PendingIndex := #ValveIndex;
+         #PendingTarget := INT_TO_USINT(#Action + 1);
+         #Pending := TRUE;
+         RETURN;
+      END_IF;
+   ELSIF (#Request = 13) OR (#Request = 14) THEN
+      // 调节阀百分比给定：校验 0..100% 与 AO 端点跨度后写入
+      #RegIndex := USINT_TO_INT(#Request) - 8;
+      #Setpoint := "DB_WTS_HMI_DN100".Setpoint_pct;
+      IF (#Setpoint >= 0.0) AND (#Setpoint <= 100.0) THEN
+         IF "DB_WTS_RegValveAnalogIO".Data.AO_RawAt20mA[#RegIndex] >
+            "DB_WTS_RegValveAnalogIO".Data.AO_RawAt4mA[#RegIndex] THEN
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#RegIndex] := #Setpoint;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#RegIndex] := TRUE;
+            "DB_WTS_HMI_DN100".ResultCode := 0;
+         ELSE
+            "DB_WTS_HMI_DN100".ResultCode := 3;
+         END_IF;
+      END_IF;
+   ELSIF (#Request = 15) OR (#Request = 16) THEN
+      // 输出命令：15 = 开，16 = 关
+      "DB_WTS_HMI_DN100".OutputCommand := (#Request = 15);
+      "DB_WTS_HMI_DN100".ResultCode := 0;
+   ELSIF (#Request = 17) OR (#Request = 18) THEN
+      // 气缸命令：17 = 开，18 = 关
+      "DB_WTS_SR40_ValveControl".Data.AirCommand[3] := (#Request = 17);
+      "DB_WTS_HMI_DN100".ResultCode := 0;
+   END_IF;
+
+   // 末尾清除命令码
+   "DB_WTS_HMI_DN100".Command := 0;
+END_FUNCTION_BLOCK

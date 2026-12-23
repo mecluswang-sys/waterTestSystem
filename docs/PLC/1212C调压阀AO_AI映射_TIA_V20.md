@@ -1,4 +1,4 @@
-﻿# 1212C 调压阀 AO/AI 映射（TIA Portal V20）
+# 1212C 调压阀 AO/AI 映射（TIA Portal V20）
 
 ## 1. 控制架构与本阶段范围
 
@@ -108,7 +108,7 @@ FB 结果与七路标签均为 INT。无效时不覆盖本路输出映像，不�
 
 反馈原本已由 `AI_RawIn` 转换为 `AI_Position_pct`，必须先配置每路 `AI_RawAt4mA/20mA` 并确认 `AI_Valid=TRUE`。目标百分比不等于实测阀位，更不等于流量百分比；当前假设阀门 4 mA=0%、20 mA=100%，反向或非线性执行器需另行确认。
 
-分区只读汇总见 [RS485 工程量与设备归属](RS485分组采集_TIA_V20.md#6-工程量与设备归属)：例如 T1 目标/反馈位于 `DB_WTS_Engineering_DN25`.Data.RegValve[0].Command_pct / Position_pct。调试命令仍写原控制 DB，而不是汇总 DB。
+分区只读汇总见 [RS485 工程量与设备归属](RS485分组采集_TIA_V20.md#6-工程量与设备归属)：例如 T1 目标/反馈位于 `DB_WTS_Engineering`.Branch[1].RegValve[0].Command_pct / Position_pct。调试命令仍写原控制 DB，而不是汇总 DB。
 
 1. 首次测试采用隔离的模拟负载；`AOEnable=FALSE` 不阻止输出。先确认每个反馈只映射到对应阀号。
 2. 逐通道施加 4、12、20 mA 标准信号，验证 AI 电流读数分别为 `4.00`、`12.00`、`20.00 mA`，反馈开度约为 `0%`、`50%`、`100%`；同时测试断线和超量程时 `AI_Valid=FALSE`。

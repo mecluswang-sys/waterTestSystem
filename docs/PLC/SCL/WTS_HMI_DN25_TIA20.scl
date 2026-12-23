@@ -1,0 +1,170 @@
+﻿DATA_BLOCK "DB_WTS_HMI_DN25"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.3
+   VAR
+      Command : USINT;
+      Setpoint_pct : REAL;
+      ResultCode : USINT;
+      OutputCommand : BOOL;
+      SR40Ready : BOOL;
+      ValveBusy : ARRAY[1..3] OF BOOL;
+      ValveFaultCode : ARRAY[1..3] OF USINT;
+      AirCommand : BOOL;
+      LifeTestStartRequest : BOOL;
+      LifeTestAbortRequest : BOOL;
+      LifeTestConfirmRequest : BOOL;
+      LifeAwaitDecision : BOOL;
+      LifeOpenCount : UDInt;
+      LifeCountValid : BOOL;
+      LifeResultCode : USInt;
+   END_VAR
+BEGIN
+   OutputCommand := FALSE;
+   SR40Ready := FALSE;
+   AirCommand := FALSE;
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_HMI_DN25"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.2
+   VAR_OUTPUT
+      StoppedValve : INT;
+   END_VAR
+   VAR
+      Initialized : BOOL;
+      Pending : BOOL;
+      PendingIndex : INT;
+      PendingTarget : USINT;
+      ResetIndex : INT;
+   END_VAR
+   VAR_TEMP
+      Request : USINT;
+      ValveIndex : INT;
+      Action : INT;
+      RegIndex : INT;
+      Index : INT;
+      Setpoint : REAL;
+   END_VAR
+BEGIN
+   #StoppedValve := 0;
+   // PLC 启动后丢弃残留 HMI 命令，防止重启时自动动作。
+   IF NOT #Initialized THEN
+      "DB_WTS_HMI_DN25".Command := 0;
+      "DB_WTS_HMI_DN25".ResultCode := 1;
+      #Pending := FALSE;
+      #ResetIndex := 0;
+      #Initialized := TRUE;
+      RETURN;
+   END_IF;
+
+   #Request := "DB_WTS_HMI_DN25".Command;
+   IF "DB_WTS_DN25_ManualHMI".OwnsOutputs OR "DB_WTS_EmergencyStop".StopLatched THEN
+      #Pending := FALSE;
+      IF ((#Request >= 1) AND (#Request <= 12)) OR ((#Request >= 15) AND (#Request <= 18)) THEN
+         "DB_WTS_HMI_DN25".Command := USINT#0;
+         "DB_WTS_HMI_DN25".ResultCode := USINT#3;
+         #Request := USINT#0;
+      END_IF;
+   END_IF;
+   IF (#Request = 3) OR (#Request = 7) OR (#Request = 11) THEN
+      #StoppedValve := 6 + (USINT_TO_INT(#Request) - 3) / 4;
+      "DB_WTS_SR40_ValveControl".Data.Command[#StoppedValve] := 0;
+      IF #PendingIndex = #StoppedValve THEN
+         #Pending := FALSE;
+      END_IF;
+      "DB_WTS_HMI_DN25".Command := 0;
+      "DB_WTS_HMI_DN25".ResultCode := 0;
+   END_IF;
+   IF #ResetIndex <> 0 THEN
+      "DB_WTS_SR40_ValveControl".Data.ResetFault[#ResetIndex] := FALSE;
+      #ResetIndex := 0;
+      RETURN;
+   END_IF;
+
+   IF #StoppedValve <> 0 THEN
+      RETURN;
+   END_IF;
+   IF #Pending THEN
+      #Pending := FALSE;
+      // 上一扫描已发送停止命令；本扫描再次确认反馈、超时参数和故障后执行目标动作。
+      IF "FC_WTS_SR40_ManualValveStatus"(ValveIndex := #PendingIndex, CheckFault := TRUE) = BYTE#0 THEN
+         "DB_WTS_SR40_ValveControl".Data.Command[#PendingIndex] := #PendingTarget;
+         "DB_WTS_HMI_DN25".ResultCode := 0;
+      ELSE
+         "DB_WTS_SR40_ValveControl".Data.Command[#PendingIndex] := 0;
+         "DB_WTS_HMI_DN25".ResultCode := 3;
+      END_IF;
+      "DB_WTS_HMI_DN25".Command := 0;
+      RETURN;
+   END_IF;
+
+   IF #Request = 0 THEN
+      RETURN;
+   END_IF;
+   "DB_WTS_HMI_DN25".ResultCode := 2;
+
+   // 命令 1..12 对应 S6、S7、S8，每台阀依次为：打开、关闭、停止、故障复位。
+   IF (#Request >= 1) AND (#Request <= 12) THEN
+      #ValveIndex := 6 + (USINT_TO_INT(#Request) - 1) / 4;
+      #Action := (USINT_TO_INT(#Request) - 1) MOD 4;
+      IF "DB_WTS_SR40_ValveControl".Data.Busy[#ValveIndex] THEN
+         "DB_WTS_HMI_DN25".ResultCode := 4;
+      ELSIF #Action = 3 THEN
+         // 故障复位采用单扫描上升沿；下一扫描通过 ResetIndex 自动清零。
+         IF "FC_WTS_SR40_ManualValveStatus"(ValveIndex := #ValveIndex, CheckFault := FALSE) = BYTE#0 THEN
+            "DB_WTS_SR40_ValveControl".Data.Command[#ValveIndex] := 0;
+            "DB_WTS_SR40_ValveControl".Data.ResetFault[#ValveIndex] := TRUE;
+            #ResetIndex := #ValveIndex;
+            "DB_WTS_HMI_DN25".ResultCode := 0;
+         ELSE
+            "DB_WTS_HMI_DN25".ResultCode := 3;
+         END_IF;
+      ELSE
+         // 打开或关闭前先插入一个完整停止扫描，防止开/关线圈直接反向。
+         "DB_WTS_SR40_ValveControl".Data.Command[#ValveIndex] := 0;
+         #PendingIndex := #ValveIndex;
+         #PendingTarget := INT_TO_USINT(#Action + 1);
+         #Pending := TRUE;
+         RETURN;
+      END_IF;
+   // 命令 13/14 分别应用 DN25 调压阀 T2/T3 的开度百分比。
+   ELSIF (#Request = 13) OR (#Request = 14) THEN
+      #RegIndex := USINT_TO_INT(#Request) - 12;
+      #Setpoint := "DB_WTS_HMI_DN25".Setpoint_pct;
+      IF (#Setpoint >= 0.0) AND (#Setpoint <= 100.0) THEN
+         "DB_WTS_HMI_DN25".ResultCode := 0;
+         FOR #Index := 0 TO 3 DO
+            IF "DB_WTS_RegValveAnalogIO".Data.AO_RawAt20mA[#Index] <=
+               "DB_WTS_RegValveAnalogIO".Data.AO_RawAt4mA[#Index] THEN
+               "DB_WTS_HMI_DN25".ResultCode := 3;
+            END_IF;
+         END_FOR;
+         IF "DB_WTS_HMI_DN25".ResultCode = 0 THEN
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#RegIndex] := #Setpoint;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#RegIndex] := TRUE;
+         END_IF;
+      END_IF;
+   ELSIF (#Request = 15) OR (#Request = 16) THEN
+      "DB_WTS_HMI_DN25".OutputCommand := (#Request = 15);
+      "DB_WTS_HMI_DN25".ResultCode := 0;
+   ELSIF (#Request = 17) OR (#Request = 18) THEN
+      "DB_WTS_SR40_ValveControl".Data.AirCommand[1] := (#Request = 17);
+      "DB_WTS_HMI_DN25".ResultCode := 0;
+   ELSIF #Request = USINT#23 THEN
+      "DB_WTS_HMI_DN25".LifeTestStartRequest := TRUE;
+      "DB_WTS_HMI_DN25".Command := 0;
+      "DB_WTS_HMI_DN25".ResultCode := 0;
+      RETURN;
+   ELSIF #Request = USINT#24 THEN
+      "DB_WTS_HMI_DN25".LifeTestAbortRequest := TRUE;
+      "DB_WTS_HMI_DN25".Command := 0;
+      "DB_WTS_HMI_DN25".ResultCode := 0;
+      RETURN;
+   ELSIF #Request = USINT#25 THEN
+      "DB_WTS_HMI_DN25".LifeTestConfirmRequest := TRUE;
+      "DB_WTS_HMI_DN25".Command := 0;
+      "DB_WTS_HMI_DN25".ResultCode := 0;
+      RETURN;
+   END_IF;
+   "DB_WTS_HMI_DN25".Command := 0;
+END_FUNCTION_BLOCK

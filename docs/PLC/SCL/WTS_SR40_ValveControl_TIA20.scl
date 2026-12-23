@@ -1,0 +1,351 @@
+﻿TYPE "UDT_WTS_SR40_ValveControl"
+// -----------------------------------------------------------------------------
+// UDT_WTS_SR40_ValveControl
+// -----------------------------------------------------------------------------
+// 用途：
+//   SR40 阀门控制数据结构，保存 15 台阀门的命令、超时、复位、输出状态、
+//   运行状态、故障码，以及打包后的数字量输出命令字节和气缸命令。
+//
+// 成员说明：
+//   - Command        : [1..15] 阀门命令：0 = 停止，1 = 开，2 = 关。
+//   - MoveTimeout    : [1..15] 阀门动作超时时间（默认 T#40s，见 DB 初始值）。
+//   - ResetFault     : [1..15] 故障复位（上升沿有效，且要求 Command = 0）。
+//   - OpenOutput     : [1..15] 开阀输出（内部状态，最终打包到 DigitalCommand）。
+//   - CloseOutput    : [1..15] 关阀输出（内部状态，最终打包到 DigitalCommand）。
+//   - Busy           : [1..15] 阀门动作中。
+//   - Done           : [1..15] 阀门动作完成（到达目标限位）。
+//   - FaultCode      : [1..15] 故障码（含义见 FB_WTS_SR40_SingleValve）。
+//   - DigitalCommand : [0..4] 打包后的数字量输出字节，对应 SMART_DO_0..SMART_DO_4。
+//   - AirCommand     : [1..3] 气缸命令，打包到 DigitalCommand[4]。
+//
+// 故障码（FaultCode）约定：
+//   0 = 无故障
+//   1 = MoveTimeout 配置无效（<= 0ms）
+//   2 = 开/关限位同时为 TRUE（反馈冲突）
+//   3 = Command 越界（> 2）
+//   4 = 运行中直接换向（禁止开/关直接切换）
+//   5 = 反馈数据无效（DataValid = FALSE）
+//   6 = 动作超时（TravelTimer 到期）
+// -----------------------------------------------------------------------------
+VERSION : 0.1
+   STRUCT
+      Command         : ARRAY[1..15] OF USINT;      // 0=停止, 1=开, 2=关
+      MoveTimeout     : ARRAY[1..15] OF TIME;       // 动作超时时间
+      ResetFault      : ARRAY[1..15] OF BOOL;       // 故障复位（上升沿）
+      OpenOutput      : ARRAY[1..15] OF BOOL;       // 开阀输出状态
+      CloseOutput     : ARRAY[1..15] OF BOOL;       // 关阀输出状态
+      Busy            : ARRAY[1..15] OF BOOL;       // 动作中
+      Done            : ARRAY[1..15] OF BOOL;       // 动作完成
+      FaultCode       : ARRAY[1..15] OF USINT;      // 故障码
+      DigitalCommand  : ARRAY[0..4] OF BYTE;        // 打包数字量输出字节
+      AirCommand      : ARRAY[1..3] OF BOOL;        // 气缸命令
+   END_STRUCT;
+END_TYPE
+
+DATA_BLOCK "DB_WTS_SR40_ValveControl"
+// -----------------------------------------------------------------------------
+// DB_WTS_SR40_ValveControl
+// -----------------------------------------------------------------------------
+// 用途：
+//   保存 SR40 阀门控制的全局数据实例。
+//
+// 成员：
+//   - Data : UDT_WTS_SR40_ValveControl 实例。
+//
+// 初始值：
+//   - 15 台阀门的 MoveTimeout 均初始化为 T#40s。
+//
+// 注意：
+//   - 该 DB 为非优化访问（S7_Optimized_Access := 'FALSE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_SR40_ValveControl";           // 阀门控制数据
+   END_VAR
+BEGIN
+   Data.Command[5] := USINT#1;
+   Data.Command[6] := USINT#2;
+   Data.Command[9] := USINT#2;
+   Data.Command[12] := USINT#2;
+   Data.MoveTimeout[1] := T#40s;
+   Data.MoveTimeout[2] := T#40s;
+   Data.MoveTimeout[3] := T#40s;
+   Data.MoveTimeout[4] := T#40s;
+   Data.MoveTimeout[5] := T#40s;
+   Data.MoveTimeout[6] := T#40s;
+   Data.MoveTimeout[7] := T#40s;
+   Data.MoveTimeout[8] := T#40s;
+   Data.MoveTimeout[9] := T#40s;
+   Data.MoveTimeout[10] := T#40s;
+   Data.MoveTimeout[11] := T#40s;
+   Data.MoveTimeout[12] := T#40s;
+   Data.MoveTimeout[13] := T#40s;
+   Data.MoveTimeout[14] := T#40s;
+   Data.MoveTimeout[15] := T#40s;
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_SR40_ManualValveStatus" : BYTE
+VERSION : 0.1
+   VAR_INPUT
+      ValveIndex : INT;
+      CheckFault : BOOL;
+   END_VAR
+BEGIN
+   IF NOT "DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN
+      #FC_WTS_SR40_ManualValveStatus := BYTE#7;
+   ELSIF NOT "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#ValveIndex] THEN
+      #FC_WTS_SR40_ManualValveStatus := BYTE#8;
+   ELSIF "DB_WTS_SR40_ValveControl".Data.MoveTimeout[#ValveIndex] <= T#0ms THEN
+      #FC_WTS_SR40_ManualValveStatus := BYTE#9;
+   ELSIF #CheckFault AND ("DB_WTS_SR40_ValveControl".Data.FaultCode[#ValveIndex] <> 0) THEN
+      #FC_WTS_SR40_ManualValveStatus := BYTE#10;
+   ELSE
+      #FC_WTS_SR40_ManualValveStatus := BYTE#0;
+   END_IF;
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_WTS_SR40_SingleValve"
+// -----------------------------------------------------------------------------
+// FB_WTS_SR40_SingleValve
+// -----------------------------------------------------------------------------
+// 功能：
+//   单台 SR40 阀门的命令处理与输出控制，包含限位反馈、超时、换向禁止、
+//   故障锁存与复位。
+//
+// 输入：
+//   - DataValid   : 反馈数据有效（来自 FB_WTS_SR40_ValveFeedback）。
+//   - OpenLimit   : 开到位反馈。
+//   - CloseLimit  : 关到位反馈。
+//   - Command     : 命令：0 = 停止，1 = 开，2 = 关。
+//   - MoveTimeout : 动作超时时间（必须 > 0ms）。
+//   - ResetFault  : 故障复位（上升沿，且 Command = 0 时生效）。
+//
+// 输出：
+//   - OpenOutput  : 开阀输出。
+//   - CloseOutput : 关阀输出。
+//   - Busy        : 动作中（OpenOutput 或 CloseOutput 为 TRUE）。
+//   - Done        : 动作完成（到达目标限位）。
+//   - FaultCode   : 故障码（0 = 无故障，含义见 UDT 头部说明）。
+//
+// 处理逻辑：
+//   1) 检测 ResetFault 上升沿。
+//   2) 优先处理禁止动作条件（任一满足即撤销输出并置对应故障码）：
+//      - DataValid = FALSE        -> FaultCode = 5
+//      - 开/关限位同时为 TRUE      -> FaultCode = 2
+//      - MoveTimeout <= 0ms       -> FaultCode = 1
+//      - Command > 2              -> FaultCode = 3
+//      - 已锁存故障               -> 仅 ResetFault 上升沿且 Command = 0 时清除
+//   3) 正常命令处理：
+//      - Command = 0：停止。
+//      - Command = 1/2：若运行中直接反向，则 FaultCode = 4；
+//        否则接受目标命令。
+//      - 到达对应方向限位后停止输出并置 Done = TRUE。
+//   4) 超时监控：TravelTimer 到期后撤销输出并置 FaultCode = 6。
+//   5) 由单一 ActiveCommand 生成 OpenOutput/CloseOutput，保证开、关不会同时为 TRUE。
+//
+// 注意：
+//   - 本 FB 为优化访问（S7_Optimized_Access := 'TRUE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      DataValid    : BOOL;                          // 反馈数据有效
+      OpenLimit    : BOOL;                          // 开到位反馈
+      CloseLimit   : BOOL;                          // 关到位反馈
+      Command      : USINT;                         // 0=停止, 1=开, 2=关
+      MoveTimeout  : TIME;                          // 动作超时时间
+      ResetFault   : BOOL;                          // 故障复位（上升沿）
+   END_VAR
+   VAR_OUTPUT
+      OpenOutput   : BOOL;                          // 开阀输出
+      CloseOutput  : BOOL;                          // 关阀输出
+      Busy         : BOOL;                          // 动作中
+      Done         : BOOL;                          // 动作完成
+      FaultCode    : USINT;                         // 故障码
+   END_VAR
+   VAR
+      ActiveCommand : USINT := 0;                   // 当前有效命令
+      ResetEdge     : R_TRIG;                       // 复位上升沿检测
+      TravelTimer   : TON;                          // 动作超时定时器
+   END_VAR
+BEGIN
+   #ResetEdge(CLK := #ResetFault);
+
+   // 先处理禁止动作条件；任一条件不满足都立即撤销开关输出。
+   IF NOT #DataValid THEN
+      #ActiveCommand := 0;
+      #Done := FALSE;
+      #FaultCode := 5;
+   ELSIF #OpenLimit AND #CloseLimit THEN
+      #ActiveCommand := 0;
+      #Done := FALSE;
+      #FaultCode := 2;
+   ELSIF #MoveTimeout <= T#0ms THEN
+      #ActiveCommand := 0;
+      #Done := FALSE;
+      #FaultCode := 1;
+   ELSIF #Command > 2 THEN
+      #ActiveCommand := 0;
+      #Done := FALSE;
+      #FaultCode := 3;
+   ELSIF #FaultCode <> 0 THEN
+      // 锁存故障只允许在停止命令下通过复位上升沿清除。
+      IF #ResetEdge.Q AND (#Command = 0) THEN
+         #FaultCode := 0;
+      END_IF;
+      #ActiveCommand := 0;
+      #Done := FALSE;
+   ELSE
+      CASE #Command OF
+         0:
+            #ActiveCommand := 0;
+            #Done := FALSE;
+         1, 2:
+            // 禁止开/关直接换向；先发一个停止扫描，再接受反向目标。
+            IF (#ActiveCommand <> 0) AND (#Command <> #ActiveCommand) THEN
+               #ActiveCommand := 0;
+               #Done := FALSE;
+               #FaultCode := 4;
+            ELSIF NOT #Done THEN
+               #ActiveCommand := #Command;
+               #Done := FALSE;
+            END_IF;
+      END_CASE;
+
+      // 到达对应方向的限位后停止输出。
+      IF ((#ActiveCommand = 1) AND #OpenLimit) OR
+         ((#ActiveCommand = 2) AND #CloseLimit) THEN
+         #ActiveCommand := 0;
+         #Done := TRUE;
+      END_IF;
+   END_IF;
+
+   #TravelTimer(IN := (#ActiveCommand <> 0), PT := #MoveTimeout);
+   IF #TravelTimer.Q THEN
+      #ActiveCommand := 0;
+      #Done := FALSE;
+      #FaultCode := 6;
+   END_IF;
+
+   // 由单一动作状态生成输出，开、关绝不会同时为 TRUE。
+   #OpenOutput := (#ActiveCommand = 1);
+   #CloseOutput := (#ActiveCommand = 2);
+   #Busy := #OpenOutput OR #CloseOutput;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_SR40_ValveControl"
+// -----------------------------------------------------------------------------
+// FB_WTS_SR40_ValveControl
+// -----------------------------------------------------------------------------
+// 功能：
+//   15 台 SR40 阀门的批量控制，调用单阀 FB，并将开/关输出与气缸命令
+//   打包到 DigitalCommand[0..4]（对应 SMART_DO_0..SMART_DO_4）。
+//
+// 输入：
+//   - Feedback : UDT_WTS_SR40_ValveFeedback 实例（阀门反馈数据）。
+//
+// 输入/输出：
+//   - IOData   : UDT_WTS_SR40_ValveControl 实例（命令、超时、输出、状态等）。
+//
+// 内部：
+//   - Valve    : [1..15] FB_WTS_SR40_SingleValve 实例。
+//
+// 处理逻辑：
+//   1) 清空 DigitalCommand[0..4]。
+//   2) 将 AirCommand[1..3] 打包到 DigitalCommand[4] 的 bit2..bit4。
+//   3) 对 1..15 号阀门依次调用单阀 FB，更新 OpenOutput/CloseOutput/
+//      Busy/Done/FaultCode。
+//   4) 按阀门编号计算其在 DigitalCommand 中的字节索引与位偏移，
+//      将 OpenOutput/CloseOutput 打包为 2 位（bit0 = Open，bit1 = Close）：
+//        Valve 1..4   -> DigitalCommand[0]
+//        Valve 5..8   -> DigitalCommand[1]
+//        Valve 9..12  -> DigitalCommand[2]
+//        Valve 13     -> DigitalCommand[3] bit4..5
+//        Valve 14     -> DigitalCommand[3] bit6..7
+//        Valve 15     -> DigitalCommand[4] bit0..1
+//
+// 注意：
+//   - 本 FB 为优化访问（S7_Optimized_Access := 'TRUE'）。
+//   - DigitalCommand[4] 同时承载 AirCommand（bit2..4）与 Valve 15（bit0..1），
+//     二者位不重叠。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Feedback : "UDT_WTS_SR40_ValveFeedback";      // 阀门反馈数据
+   END_VAR
+   VAR_IN_OUT
+      IOData : "UDT_WTS_SR40_ValveControl";         // 阀门控制数据
+   END_VAR
+   VAR
+      Valve : ARRAY[1..15] OF "FB_WTS_SR40_SingleValve"; // 单阀实例
+   END_VAR
+   VAR_TEMP
+      Index      : INT;                             // 阀门循环索引
+      ByteIndex  : INT;                             // 输出字节索引
+      BitOffset  : INT;                             // 输出位偏移
+      OutputPair : BYTE;                            // 2 位输出对
+   END_VAR
+BEGIN
+   // DigitalCommand[0..4] 对应 SMART_DO_0..SMART_DO_4。
+   FOR #Index := 0 TO 4 DO
+      #IOData.DigitalCommand[#Index] := BYTE#16#00;
+   END_FOR;
+
+   // 气缸命令打包到 DigitalCommand[4] 的 bit2..bit4
+   FOR #Index := 1 TO 3 DO
+      IF #IOData.AirCommand[#Index] THEN
+         #IOData.DigitalCommand[4] := #IOData.DigitalCommand[4] OR
+            SHL(IN := BYTE#16#01, N := #Index + 1);
+      END_IF;
+   END_FOR;
+
+   // 逐台阀门执行控制并打包输出
+   FOR #Index := 1 TO 15 DO
+      #Valve[#Index](
+         DataValid := #Feedback.ValveDataValid[#Index],
+         OpenLimit := #Feedback.ValveOpenLimit[#Index],
+         CloseLimit := #Feedback.ValveCloseLimit[#Index],
+         Command := #IOData.Command[#Index],
+         MoveTimeout := #IOData.MoveTimeout[#Index],
+         ResetFault := #IOData.ResetFault[#Index],
+         OpenOutput => #IOData.OpenOutput[#Index],
+         CloseOutput => #IOData.CloseOutput[#Index],
+         Busy => #IOData.Busy[#Index],
+         Done => #IOData.Done[#Index],
+         FaultCode => #IOData.FaultCode[#Index]);
+
+      // 计算该阀门输出在 DigitalCommand 中的字节索引与位偏移
+      CASE #Index OF
+         1..4:
+            #ByteIndex := 0;
+            #BitOffset := ((#Index - 1) * 2);
+         5..8:
+            #ByteIndex := 1;
+            #BitOffset := ((#Index - 5) * 2);
+         9..12:
+            #ByteIndex := 2;
+            #BitOffset := ((#Index - 9) * 2);
+         13:
+            #ByteIndex := 3;
+            #BitOffset := 4;
+         14:
+            #ByteIndex := 3;
+            #BitOffset := 6;
+         15:
+            #ByteIndex := 4;
+            #BitOffset := 0;
+      END_CASE;
+
+      // 将开/关输出打包为 2 位：bit0 = Open，bit1 = Close
+      #OutputPair := BYTE#16#00;
+      IF #IOData.OpenOutput[#Index] THEN
+         #OutputPair := BYTE#16#01;
+      ELSIF #IOData.CloseOutput[#Index] THEN
+         #OutputPair := BYTE#16#02;
+      END_IF;
+      #IOData.DigitalCommand[#ByteIndex] := #IOData.DigitalCommand[#ByteIndex] OR
+         SHL(IN := #OutputPair, N := #BitOffset);
+   END_FOR;
+END_FUNCTION_BLOCK

@@ -1,0 +1,20 @@
+FUNCTION "FC_WTS_ProofCloseTarget" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Phase : Int;
+      Inlet : Int;
+      Outlet : Int;
+      OutletClosed : Bool;
+      InletClosed : Bool;
+      FirstIsolationClosed : Bool;
+   END_VAR
+   VAR_OUTPUT
+      Target : Int;
+   END_VAR
+BEGIN
+   #Target := #Outlet;
+   IF #Phase > 1 THEN #Target := #Inlet + #Phase - 2; END_IF;
+   #FC_WTS_ProofCloseTarget := ((#Phase = 1) OR #OutletClosed) AND
+      ((#Phase <= 2) OR #InletClosed) AND ((#Phase <= 3) OR #FirstIsolationClosed);
+END_FUNCTION

@@ -1,0 +1,720 @@
+DATA_BLOCK "DB_WTS_DN25_ManualHMI"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      PrepareRequest : Bool;
+      ProofRequest : Bool;
+      HighLeakRequest : Bool;
+      HighLeakResult : "WTS_ManualHighLeakResult";
+      LowLeakRequest : Bool;
+      LowLeakResult : "WTS_ManualHighLeakResult";
+      PurgeRequest : Bool;
+      ResetRequest : Bool;
+      Busy : Bool;
+      Done : Bool;
+      Fault : Bool;
+      OwnsOutputs : Bool;
+      Step : Int;
+      ResultCode : Int;
+      P8Start : Real;
+      P8End : Real;
+      PressureDrop : Real;
+      PressureDropValid : Bool;
+      AbortRequest : Bool;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN50_ManualHMI"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      PrepareRequest : Bool;
+      ProofRequest : Bool;
+      HighLeakRequest : Bool;
+      HighLeakResult : "WTS_ManualHighLeakResult";
+      LowLeakRequest : Bool;
+      LowLeakResult : "WTS_ManualHighLeakResult";
+      PurgeRequest : Bool;
+      ResetRequest : Bool;
+      Busy : Bool;
+      Done : Bool;
+      Fault : Bool;
+      OwnsOutputs : Bool;
+      Step : Int;
+      ResultCode : Int;
+      P13Start : Real;
+      P13End : Real;
+      PressureDrop : Real;
+      PressureDropValid : Bool;
+      AbortRequest : Bool;
+      Operation : USInt;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN100_ManualHMI"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      PrepareRequest : Bool;
+      ProofRequest : Bool;
+      HighLeakRequest : Bool;
+      HighLeakResult : "WTS_ManualHighLeakResult";
+      LowLeakRequest : Bool;
+      LowLeakResult : "WTS_ManualHighLeakResult";
+      PurgeRequest : Bool;
+      ResetRequest : Bool;
+      AbortRequest : Bool;
+      Busy : Bool;
+      Fault : Bool;
+      Done : Bool;
+      Operation : USInt;
+      Step : Int;
+      ResultCode : Int;
+      P18Start : Real;
+      P18End : Real;
+      PressureDrop : Real;
+      PressureDropValid : Bool;
+      OwnsOutputs : Bool;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_ManualLeakStep" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Step : Int;
+   END_VAR
+BEGIN
+   #FC_WTS_ManualLeakStep := ((#Step >= 45) AND (#Step <= 54)) OR ((#Step >= 65) AND (#Step <= 74));
+END_FUNCTION
+
+FUNCTION "FC_WTS_ManualLeakPressureStable" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Target : Real;
+   END_VAR
+BEGIN
+   #FC_WTS_ManualLeakPressureStable := "FB_WTS_LargePumpPressureSequence_DB".Ready AND
+      ("DB_WTS_LargePumpPCRequest".PumpIndex = 1) AND
+      "DB_WTS_Engineering".Pressure[3].Valid AND
+      "DB_WTS_T1_PressurePID".Data.Active AND "DB_WTS_T1_PressurePID".Data.OutputValid AND
+      "DB_WTS_T1_PressurePID".Data.Locked AND
+      (ABS("FB_WTS_T1_PressurePID_DB".LastTarget_kgf_cm2 - #Target) <= 0.001) AND
+      (ABS("DB_WTS_T1_PressurePID".Data.Error_kgf_cm2) <= "DB_WTS_T1_PressurePID".Data.StableTolerance) AND
+      "DB_WTS_VFD_ManualAO".Data.LargeAppliedValid AND NOT "DB_WTS_VFD_ManualAO".Data.WritePending AND
+      NOT "DB_WTS_VFD_ManualAO".Data.AOWriteBusy AND NOT "DB_WTS_VFD_ManualAO".Data.WriteFault AND
+      NOT "DB_WTS_VFD_ManualAO".Data.WriteBlocked AND
+      (ABS("DB_WTS_VFD_ManualAO".Data.LargeApplied_mA -
+         (4.0 + "FB_WTS_PC_Overview_DB".PumpFrequencyState_Hz[1] * 16.0 / 50.0)) <= 0.001);
+END_FUNCTION
+
+FUNCTION "FC_WTS_ApplyManualOutputs" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Inlet : Int;
+      Outlet : Int;
+      AirIndex : Int;
+      ClearValves : Bool;
+      CoilRequest : USInt;
+      AirRequest : USInt;
+   END_VAR
+   VAR_IN_OUT
+      ValveRequest : Array[6..15] of USInt;
+      CoilCommand : Bool;
+   END_VAR
+   VAR_TEMP
+      Index : Int;
+      Target : USInt;
+   END_VAR
+BEGIN
+   FOR #Index := #Inlet TO #Outlet DO
+      #Target := #ValveRequest[#Index];
+      IF #ClearValves OR
+         (("DB_WTS_SR40_ValveControl".Data.Command[#Index] <> USINT#0) AND
+          ("DB_WTS_SR40_ValveControl".Data.Command[#Index] <> #Target)) THEN
+         "DB_WTS_SR40_ValveControl".Data.Command[#Index] := USINT#0;
+      ELSE
+         "DB_WTS_SR40_ValveControl".Data.Command[#Index] := #Target;
+      END_IF;
+   END_FOR;
+   IF #CoilRequest <> USINT#0 THEN
+      #CoilCommand := (#CoilRequest = USINT#1);
+   END_IF;
+   IF #AirRequest <> USINT#0 THEN
+      "DB_WTS_SR40_ValveControl".Data.AirCommand[#AirIndex] := (#AirRequest = USINT#1);
+   END_IF;
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_WTS_BranchManualSequence"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Line : USInt;
+      ExclusivePermit : Bool;
+      EmergencyStop : Bool;
+      Feedback : "UDT_WTS_SR40_ValveFeedback";
+      ValveControl : "UDT_WTS_SR40_ValveControl";
+      CoilOn : Bool;
+      AirOn : Bool;
+      ProofSample : "WTS_MSample";
+      LeakSample : "WTS_MSample";
+      HighLeakMs : UDInt;
+      LeakSampleGapMs : UDInt;
+      NowMs : UDInt;
+      HighDropMax : Real;
+      LeakPressureStable : Bool;
+      LeakExclusivePermit : Bool;
+   END_VAR
+   VAR_IN_OUT
+      Candidate : "WTS_BranchRunRecipe";
+   END_VAR
+   VAR_OUTPUT
+      ValveRequest : Array[6..15] of USInt;
+      CoilRequest : USInt;
+      AirRequest : USInt;
+      LeakTarget : Real;
+   END_VAR
+   VAR
+      StepTimer : TON;
+      Purge : "FB_WTS_ManualPurge";
+      HighLeak : "FB_WTS_ManualHighLeak";
+      LastStep : Int;
+      LastSeq : UDInt;
+      ProofWindow : "FB_WTS_PressureWindow";
+      Limit : Real;
+      Initialized : Bool;
+   END_VAR
+   VAR_TEMP
+      IsDN100 : Bool;
+      Inlet : Int;
+      LeakIsolation : Int;
+      PurgeIsolation : Int;
+      Outlet : Int;
+      ProofId : Int;
+      ProofStartStep : Int;
+      PressureOK : Bool;
+      PrepareRequest : Bool;
+      ProofRequest : Bool;
+      HighLeakRequest : Bool;
+      LowLeakRequest : Bool;
+      LowLeak : Bool;
+      LeakBand : Int;
+      LeakMapOK : Bool;
+      LeakHz : Real;
+      PurgeRequest : Bool;
+      ResetRequest : Bool;
+      AbortRequest : Bool;
+      Busy : Bool;
+      Done : Bool;
+      Fault : Bool;
+      OwnsOutputs : Bool;
+      HmiStep : Int;
+      Operation : USInt;
+      ResultCode : Int;
+      StepError : Int;
+      ProofStart : Real;
+      ProofEnd : Real;
+      PressureDrop : Real;
+      PressureDropValid : Bool;
+      Index : Int;
+      ProofCloseReady : Bool;
+      Step : Int;
+      Requests : Int;
+      Healthy : Bool;
+      Opened : Array[6..15] of Bool;
+      Closed : Array[6..15] of Bool;
+      WasBusy : Bool;
+      NewSample : Bool;
+      TimerBusy : Bool;
+      TimerStep : Int;
+   END_VAR
+BEGIN
+   #IsDN100 := #Line = USINT#100;
+   #Inlet := SEL(G := #Line = USINT#50, IN0 := INT#6, IN1 := INT#9);
+   #ProofId := SEL(G := #Line = USINT#50, IN0 := INT#8, IN1 := INT#13);
+   IF #IsDN100 THEN
+      #Inlet := 12;
+      #ProofId := 18;
+   END_IF;
+   #LeakIsolation := #Inlet + 1;
+   #PurgeIsolation := SEL(G := #IsDN100, IN0 := #LeakIsolation, IN1 := INT#14);
+   #Outlet := #PurgeIsolation + 1;
+   #ProofStartStep := SEL(G := #IsDN100, IN0 := INT#23, IN1 := INT#24);
+   #Operation := USINT#0;
+   IF #IsDN100 THEN
+      #PrepareRequest := "DB_WTS_DN100_ManualHMI".PrepareRequest;
+      #ProofRequest := "DB_WTS_DN100_ManualHMI".ProofRequest;
+      #HighLeakRequest := "DB_WTS_DN100_ManualHMI".HighLeakRequest;
+      #LowLeakRequest := "DB_WTS_DN100_ManualHMI".LowLeakRequest;
+      #PurgeRequest := "DB_WTS_DN100_ManualHMI".PurgeRequest;
+      #ResetRequest := "DB_WTS_DN100_ManualHMI".ResetRequest;
+      #AbortRequest := "DB_WTS_DN100_ManualHMI".AbortRequest;
+      #Busy := "DB_WTS_DN100_ManualHMI".Busy;
+      #Done := "DB_WTS_DN100_ManualHMI".Done;
+      #Fault := "DB_WTS_DN100_ManualHMI".Fault;
+      #OwnsOutputs := "DB_WTS_DN100_ManualHMI".OwnsOutputs;
+      #HmiStep := "DB_WTS_DN100_ManualHMI".Step;
+      #Operation := "DB_WTS_DN100_ManualHMI".Operation;
+      #ResultCode := "DB_WTS_DN100_ManualHMI".ResultCode;
+      #ProofStart := "DB_WTS_DN100_ManualHMI".P18Start;
+      #ProofEnd := "DB_WTS_DN100_ManualHMI".P18End;
+      #PressureDrop := "DB_WTS_DN100_ManualHMI".PressureDrop;
+      #PressureDropValid := "DB_WTS_DN100_ManualHMI".PressureDropValid;
+   ELSIF #Line = USINT#50 THEN
+      #PrepareRequest := "DB_WTS_DN50_ManualHMI".PrepareRequest;
+      #ProofRequest := "DB_WTS_DN50_ManualHMI".ProofRequest;
+      #HighLeakRequest := "DB_WTS_DN50_ManualHMI".HighLeakRequest;
+      #LowLeakRequest := "DB_WTS_DN50_ManualHMI".LowLeakRequest;
+      #PurgeRequest := "DB_WTS_DN50_ManualHMI".PurgeRequest;
+      #ResetRequest := "DB_WTS_DN50_ManualHMI".ResetRequest;
+      #AbortRequest := "DB_WTS_DN50_ManualHMI".AbortRequest;
+      "DB_WTS_DN50_ManualHMI".AbortRequest := FALSE;
+      #Busy := "DB_WTS_DN50_ManualHMI".Busy;
+      #Done := "DB_WTS_DN50_ManualHMI".Done;
+      #Fault := "DB_WTS_DN50_ManualHMI".Fault;
+      #OwnsOutputs := "DB_WTS_DN50_ManualHMI".OwnsOutputs;
+      #HmiStep := "DB_WTS_DN50_ManualHMI".Step;
+      #ResultCode := "DB_WTS_DN50_ManualHMI".ResultCode;
+      #ProofStart := "DB_WTS_DN50_ManualHMI".P13Start;
+      #ProofEnd := "DB_WTS_DN50_ManualHMI".P13End;
+      #PressureDrop := "DB_WTS_DN50_ManualHMI".PressureDrop;
+      #PressureDropValid := "DB_WTS_DN50_ManualHMI".PressureDropValid;
+   ELSE
+      #PrepareRequest := "DB_WTS_DN25_ManualHMI".PrepareRequest;
+      #ProofRequest := "DB_WTS_DN25_ManualHMI".ProofRequest;
+      #HighLeakRequest := "DB_WTS_DN25_ManualHMI".HighLeakRequest;
+      #LowLeakRequest := "DB_WTS_DN25_ManualHMI".LowLeakRequest;
+      #PurgeRequest := "DB_WTS_DN25_ManualHMI".PurgeRequest;
+      #ResetRequest := "DB_WTS_DN25_ManualHMI".ResetRequest;
+      #AbortRequest := "DB_WTS_DN25_ManualHMI".AbortRequest;
+      "DB_WTS_DN25_ManualHMI".AbortRequest := FALSE;
+      #Busy := "DB_WTS_DN25_ManualHMI".Busy;
+      #Done := "DB_WTS_DN25_ManualHMI".Done;
+      #Fault := "DB_WTS_DN25_ManualHMI".Fault;
+      #OwnsOutputs := "DB_WTS_DN25_ManualHMI".OwnsOutputs;
+      #HmiStep := "DB_WTS_DN25_ManualHMI".Step;
+      #ResultCode := "DB_WTS_DN25_ManualHMI".ResultCode;
+      #ProofStart := "DB_WTS_DN25_ManualHMI".P8Start;
+      #ProofEnd := "DB_WTS_DN25_ManualHMI".P8End;
+      #PressureDrop := "DB_WTS_DN25_ManualHMI".PressureDrop;
+      #PressureDropValid := "DB_WTS_DN25_ManualHMI".PressureDropValid;
+   END_IF;
+   #Healthy := #Feedback.SR40Ready;
+   FOR #Index := 6 TO 15 DO
+      #ValveRequest[#Index] := USINT#0;
+   END_FOR;
+   FOR #Index := #Inlet TO #Outlet DO
+      #Healthy := #Healthy AND #Feedback.ValveDataValid[#Index] AND (#ValveControl.FaultCode[#Index] = USINT#0);
+      #Opened[#Index] := #Feedback.ValveDataValid[#Index] AND NOT #ValveControl.Busy[#Index] AND (#Feedback.ValveState[#Index] = USINT#3);
+      #Closed[#Index] := #Feedback.ValveDataValid[#Index] AND NOT #ValveControl.Busy[#Index] AND (#Feedback.ValveState[#Index] = USINT#2);
+   END_FOR;
+   #CoilRequest := USINT#0;
+   #AirRequest := USINT#0;
+   IF #IsDN100 AND NOT #Initialized THEN
+      "DB_WTS_DN100_ManualHMI".PrepareRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".ProofRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".HighLeakRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".HighLeakResult.Status := USINT#0;
+      "DB_WTS_DN100_ManualHMI".LowLeakRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".LowLeakResult.Status := USINT#0;
+      "DB_WTS_DN100_ManualHMI".PurgeRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".ResetRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".AbortRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".Busy := FALSE;
+      "DB_WTS_DN100_ManualHMI".Fault := #EmergencyStop;
+      "DB_WTS_DN100_ManualHMI".Done := FALSE;
+      "DB_WTS_DN100_ManualHMI".Operation := USINT#0;
+      "DB_WTS_DN100_ManualHMI".Step := 0;
+      "DB_WTS_DN100_ManualHMI".ResultCode := 0;
+      "DB_WTS_DN100_ManualHMI".PressureDropValid := FALSE;
+      #LastSeq := #ProofSample.Seq;
+      #LastStep := -1;
+      #Initialized := TRUE;
+      IF #EmergencyStop THEN
+         "DB_WTS_DN100_ManualHMI".ResultCode := 2;
+         #ValveRequest[#Inlet] := USINT#2;
+         #ValveRequest[#PurgeIsolation] := USINT#2;
+         #ValveRequest[#Outlet] := USINT#1;
+         #AirRequest := USINT#2;
+         #CoilRequest := USINT#2;
+      END_IF;
+      RETURN;
+   END_IF;
+   #WasBusy := #Busy;
+   #TimerBusy := #Busy;
+   #TimerStep := #HmiStep;
+   #NewSample := (#ProofSample.Seq <> UDINT#0) AND (#ProofSample.Seq <> #LastSeq);
+   #LastSeq := #ProofSample.Seq;
+   IF NOT #IsDN100 AND #ResetRequest AND NOT #EmergencyStop AND #ExclusivePermit AND #Healthy THEN
+      #Fault := FALSE;
+      #ResultCode := 0;
+   END_IF;
+   IF #Line = USINT#50 THEN
+      "DB_WTS_DN50_ManualHMI".ResetRequest := FALSE;
+   ELSIF NOT #IsDN100 THEN
+      "DB_WTS_DN25_ManualHMI".ResetRequest := FALSE;
+   END_IF;
+   #Requests := 0;
+   IF #PrepareRequest THEN #Requests := #Requests + 1; END_IF;
+   IF #ProofRequest THEN #Requests := #Requests + 1; END_IF;
+   IF #HighLeakRequest THEN #Requests := #Requests + 1; END_IF;
+   IF #LowLeakRequest THEN #Requests := #Requests + 1; END_IF;
+   IF #PurgeRequest THEN #Requests := #Requests + 1; END_IF;
+   IF (#Requests > 0) AND NOT #WasBusy AND NOT #Fault AND NOT #AbortRequest THEN
+      IF (#Requests = 1) AND #ExclusivePermit AND NOT #EmergencyStop AND #Healthy AND
+         (NOT (#HighLeakRequest OR #LowLeakRequest) OR #LeakExclusivePermit) THEN
+         #Busy := TRUE;
+         #Done := FALSE;
+         #ResultCode := 0;
+         IF #PrepareRequest THEN
+            #Index := SEL(G := #Line = USINT#50, IN0 := INT#1, IN1 := INT#3);
+            IF #IsDN100 THEN #Index := 5; END_IF;
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#Index] := 100.0;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#Index] := TRUE;
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#Index + 1] := 100.0;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#Index + 1] := TRUE;
+            #HmiStep := 10;
+            #Operation := USINT#1;
+         ELSIF #ProofRequest THEN
+            #HmiStep := 20;
+            #Operation := USINT#2;
+            #PressureDropValid := FALSE;
+            #Limit := #HighDropMax;
+         ELSIF #HighLeakRequest OR #LowLeakRequest THEN
+            #LeakBand := SEL(G := #LowLeakRequest, IN0 := 1, IN1 := 2);
+            #LeakTarget := SEL(G := #LowLeakRequest, IN0 := #Candidate.HighPressureTarget, IN1 := #Candidate.LowPressureTarget);
+            #LeakHz := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #LeakTarget, SmallPump := FALSE, Valid => #LeakMapOK);
+            #HmiStep := SEL(G := #LowLeakRequest, IN0 := 45, IN1 := 65);
+            #Operation := SEL(G := #LowLeakRequest, IN0 := USINT#5, IN1 := USINT#6);
+            IF #LowLeakRequest AND #IsDN100 THEN
+               "DB_WTS_DN100_ManualHMI".LowLeakResult.Status := USINT#0;
+            ELSIF #LowLeakRequest AND (#Line = USINT#50) THEN
+               "DB_WTS_DN50_ManualHMI".LowLeakResult.Status := USINT#0;
+            ELSIF #LowLeakRequest THEN
+               "DB_WTS_DN25_ManualHMI".LowLeakResult.Status := USINT#0;
+            ELSIF #IsDN100 THEN
+               "DB_WTS_DN100_ManualHMI".HighLeakResult.Status := USINT#0;
+            ELSIF #Line = USINT#50 THEN
+               "DB_WTS_DN50_ManualHMI".HighLeakResult.Status := USINT#0;
+            ELSE
+               "DB_WTS_DN25_ManualHMI".HighLeakResult.Status := USINT#0;
+            END_IF;
+            IF NOT #LeakMapOK OR NOT ((#LeakHz >= #Candidate.MinHz) AND (#LeakHz <= #Candidate.MaxHz)) OR
+               (#Candidate.TargetVersion = 0) OR NOT ((#LeakTarget >= #Candidate.MinPressure[#LeakBand]) AND
+               (#LeakTarget <= #Candidate.MaxPressure[#LeakBand]) AND (#Candidate.MinPressure[#LeakBand] > 0.0)) THEN
+               #Busy := FALSE;
+               #HmiStep := 0;
+               #ResultCode := 4;
+            END_IF;
+         ELSE
+            #HmiStep := 30;
+            #Operation := USINT#3;
+         END_IF;
+      ELSE
+         #ResultCode := 1;
+      END_IF;
+   END_IF;
+   IF #IsDN100 THEN
+      "DB_WTS_DN100_ManualHMI".PrepareRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".ProofRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".HighLeakRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".LowLeakRequest := FALSE;
+      "DB_WTS_DN100_ManualHMI".PurgeRequest := FALSE;
+      IF #EmergencyStop AND NOT #Fault THEN
+         #Fault := TRUE;
+         #ResultCode := 2;
+      END_IF;
+      IF #ResetRequest AND #Fault AND #ExclusivePermit AND NOT #EmergencyStop AND #Healthy THEN
+         #Fault := FALSE;
+         #HmiStep := 0;
+         #Operation := USINT#0;
+         #ResultCode := 0;
+      END_IF;
+      "DB_WTS_DN100_ManualHMI".ResetRequest := FALSE;
+   ELSIF #Line = USINT#50 THEN
+      "DB_WTS_DN50_ManualHMI".PrepareRequest := FALSE;
+      "DB_WTS_DN50_ManualHMI".ProofRequest := FALSE;
+      "DB_WTS_DN50_ManualHMI".HighLeakRequest := FALSE;
+      "DB_WTS_DN50_ManualHMI".LowLeakRequest := FALSE;
+      "DB_WTS_DN50_ManualHMI".PurgeRequest := FALSE;
+   ELSE
+      "DB_WTS_DN25_ManualHMI".PrepareRequest := FALSE;
+      "DB_WTS_DN25_ManualHMI".ProofRequest := FALSE;
+      "DB_WTS_DN25_ManualHMI".HighLeakRequest := FALSE;
+      "DB_WTS_DN25_ManualHMI".LowLeakRequest := FALSE;
+      "DB_WTS_DN25_ManualHMI".PurgeRequest := FALSE;
+   END_IF;
+   #Step := #HmiStep;
+   IF NOT #IsDN100 THEN
+      #TimerBusy := #Busy;
+      #TimerStep := #Step;
+   END_IF;
+   #StepTimer(IN := #TimerBusy AND (#TimerStep = #LastStep), PT := T#120s);
+   #LastStep := #TimerStep;
+   #Purge(Step := SEL(G := #TimerBusy, IN0 := INT#0, IN1 := #TimerStep),
+      PathReady := #Closed[#PurgeIsolation] AND #Opened[#Outlet], CoilOn := #CoilOn, AirOn := #AirOn);
+   #StepError := 0;
+   IF #Busy THEN
+      IF #EmergencyStop OR NOT #ExclusivePermit OR NOT #Healthy OR
+         ("FC_WTS_ManualLeakStep"(Step := #Step) AND NOT #LeakExclusivePermit) THEN
+         #StepError := 2;
+      ELSIF #StepTimer.Q THEN
+         #StepError := 3;
+      ELSE
+         IF #AbortRequest THEN
+            #HmiStep := 40;
+            #Step := 40;
+            #Operation := USINT#4;
+            #PressureDropValid := FALSE;
+         END_IF;
+         CASE #Step OF
+            10:
+               #Done := "FC_WTS_ManualPrepareValves"(Inlet := #Inlet, Feedback := #Feedback,
+                  ValveControl := #ValveControl, ValveRequest := #ValveRequest);
+               IF #IsDN100 AND NOT #WasBusy THEN #Done := FALSE; END_IF;
+            20..27:
+               #CoilRequest := USINT#1;
+               IF #Step < #ProofStartStep THEN
+                  #ProofCloseReady := "FC_WTS_ProofCloseTarget"(Phase := #Step - 19, Inlet := #Inlet,
+                     Outlet := #Outlet, OutletClosed := #Closed[#Outlet], InletClosed := #Closed[#Inlet],
+                     FirstIsolationClosed := #Closed[#LeakIsolation], Target => #Index);
+                  IF #IsDN100 THEN #ValveRequest[#Index] := USINT#2; END_IF;
+                  IF NOT #ProofCloseReady OR (#IsDN100 AND (#Step <> 20) AND NOT #CoilOn) THEN
+                     #StepError := 5;
+                  ELSE
+                     #ValveRequest[#Index] := USINT#2;
+                     IF #CoilOn AND #Closed[#Index] THEN #HmiStep := #Step + 1; END_IF;
+                  END_IF;
+               ELSIF #Step <= #ProofStartStep + 1 THEN
+                  #PressureOK := #ProofSample.Good AND (#ProofSample.Id = #ProofId) AND (#ProofSample.Unit = 1);
+                  IF NOT (#Closed[#Inlet] AND #Closed[#LeakIsolation] AND #Closed[#PurgeIsolation] AND #Closed[#Outlet] AND #CoilOn) THEN
+                     #StepError := 5;
+                  ELSIF NOT #PressureOK THEN
+                     #StepError := 4;
+                  ELSIF #NewSample THEN
+                     IF #Step = #ProofStartStep THEN
+                        #ProofWindow(Capture := TRUE, NowMs := #NowMs, Pressure := #ProofSample.Value,
+                           DurationMs := UDINT#60000, Limit := #Limit, Proof := TRUE);
+                        #ProofStart := #ProofWindow.StartPressure;
+                        #HmiStep := #Step + 1;
+                     ELSE
+                        #ProofWindow(Capture := FALSE, NowMs := #NowMs, Pressure := #ProofSample.Value,
+                           DurationMs := UDINT#60000, Limit := #Limit, Proof := TRUE);
+                        IF #ProofWindow.Done THEN
+                           #ProofEnd := #ProofWindow.EndPressure;
+                           #PressureDrop := #ProofWindow.Drop;
+                           #PressureDropValid := TRUE;
+                           #HmiStep := #Step + 1;
+                        END_IF;
+                     END_IF;
+                  END_IF;
+               ELSIF #Step = #ProofStartStep + 2 THEN
+                  #CoilRequest := USINT#2;
+                  IF NOT #CoilOn THEN #HmiStep := #Step + 1; END_IF;
+               ELSIF #Step = #ProofStartStep + 3 THEN
+                  #CoilRequest := USINT#2;
+                  IF NOT #CoilOn THEN
+                     #ValveRequest[#Outlet] := USINT#1;
+                     IF #CoilOn THEN #StepError := 5;
+                     ELSIF #Opened[#Outlet] THEN
+                        #ResultCode := SEL(G := #ProofWindow.Failed, IN0 := 8, IN1 := 6);
+                        #Done := TRUE;
+                     END_IF;
+                  END_IF;
+               ELSE
+                  #CoilRequest := USINT#0;
+                  #StepError := 5;
+               END_IF;
+            30:
+               #ValveRequest[#PurgeIsolation] := USINT#2;
+               #ValveRequest[#Outlet] := USINT#1;
+               IF #AirOn THEN #StepError := 5;
+               ELSIF #Closed[#PurgeIsolation] AND #Opened[#Outlet] THEN #HmiStep := 31;
+               END_IF;
+            31..38:
+               IF #Purge.Fault THEN #StepError := 5;
+               ELSE
+                  #CoilRequest := #Purge.CoilRequest;
+                  #AirRequest := #Purge.AirRequest;
+                  #HmiStep := #Purge.NextStep;
+                  #Done := #Purge.Done;
+               END_IF;
+            40:
+               #ValveRequest[#Inlet] := USINT#2;
+               #ValveRequest[#PurgeIsolation] := USINT#2;
+               #ValveRequest[#Outlet] := USINT#1;
+               #CoilRequest := USINT#2;
+               #AirRequest := USINT#2;
+               #Done := "FC_WTS_ExitValveTargetsReached"(InletClosed := #Closed[#Inlet],
+                  IsolationClosed := #Closed[#PurgeIsolation], OutletOpen := #Opened[#Outlet]) AND NOT #CoilOn AND NOT #AirOn;
+               IF #Done THEN #ResultCode := 7; END_IF;
+            45,65:
+               #CoilRequest := USINT#2;
+               #AirRequest := USINT#2;
+               #ProofCloseReady := TRUE;
+               FOR #Index := 6 TO 12 BY 3 DO
+                  IF NOT #Feedback.ValveDataValid[#Index] OR (#ValveControl.FaultCode[#Index] <> USINT#0) THEN
+                     #ProofCloseReady := FALSE;
+                  ELSIF #ValveControl.Busy[#Index] OR (#Feedback.ValveState[#Index] <> USINT#2) THEN
+                     #ProofCloseReady := FALSE;
+                     IF NOT #ValveControl.Busy[#Index] THEN #ValveRequest[#Index] := USINT#2; END_IF;
+                  END_IF;
+               END_FOR;
+               IF #ProofCloseReady AND NOT #CoilOn AND NOT #AirOn THEN #HmiStep := #Step + 1; END_IF;
+            46,66:
+               #CoilRequest := USINT#2;
+               #AirRequest := USINT#2;
+               IF #LeakPressureStable AND NOT #CoilOn AND NOT #AirOn AND #Feedback.ValveDataValid[5] AND
+                  NOT #ValveControl.Busy[5] AND (#ValveControl.FaultCode[5] = USINT#0) AND
+                  (#Feedback.ValveState[5] = USINT#3) THEN
+                  #HmiStep := #Step + 1;
+               END_IF;
+            47,67:
+               #CoilRequest := USINT#2;
+               #AirRequest := USINT#2;
+               IF NOT #CoilOn AND NOT #AirOn AND #Feedback.ValveDataValid[5] AND
+                  NOT #ValveControl.Busy[5] AND (#ValveControl.FaultCode[5] = USINT#0) AND
+                  (#Feedback.ValveState[5] = USINT#3) THEN
+                  IF "FC_WTS_ManualPrepareValves"(Inlet := #Inlet, Feedback := #Feedback,
+                     ValveControl := #ValveControl, ValveRequest := #ValveRequest) AND #LeakPressureStable THEN
+                     #HmiStep := #Step + 3;
+                  END_IF;
+               END_IF;
+            50..54,70..74:
+               #CoilRequest := USINT#2;
+               #AirRequest := USINT#2;
+               #LowLeak := #Step >= 70;
+               #HighLeak(Step := SEL(G := #LowLeak, IN0 := #Step, IN1 := #Step - 20), InletClosed := #Closed[#Inlet], IsolationClosed := #Closed[#LeakIsolation],
+                  CoilOn := #CoilOn, AirOn := #AirOn, SampleGood := #LeakSample.Good AND (#LeakSample.Unit = 1),
+                  SampleSeq := #LeakSample.Seq, SampleMs := #LeakSample.Ms, Pressure := #LeakSample.Value,
+                  NowMs := #NowMs, HighLeakMs := SEL(G := #LowLeak, IN0 := #HighLeakMs, IN1 := #Candidate.Measure.LowLeakMs),
+                  SampleGapMs := #LeakSampleGapMs, HighDropMax := SEL(G := #LowLeak, IN0 := #HighDropMax, IN1 := #Candidate.Measure.LowLimit));
+               IF #HighLeak.CloseInlet THEN #ValveRequest[#Inlet] := USINT#2; END_IF;
+               IF #HighLeak.CloseIsolation THEN #ValveRequest[#LeakIsolation] := USINT#2; END_IF;
+               #StepError := #HighLeak.ErrorCode;
+               IF NOT #IsDN100 THEN #ResultCode := #StepError; END_IF;
+               IF NOT #IsDN100 OR ((#StepError = 0) AND NOT #HighLeak.Done) THEN
+                  #HmiStep := #HighLeak.NextStep + SEL(G := #LowLeak, IN0 := 0, IN1 := 20);
+               END_IF;
+               IF #HighLeak.Done AND (#StepError = 0) THEN
+                  IF #LowLeak AND #IsDN100 THEN
+                     "DB_WTS_DN100_ManualHMI".LowLeakResult := #HighLeak.Result;
+                  ELSIF #LowLeak AND (#Line = USINT#50) THEN
+                     "DB_WTS_DN50_ManualHMI".LowLeakResult := #HighLeak.Result;
+                  ELSIF #LowLeak THEN
+                     "DB_WTS_DN25_ManualHMI".LowLeakResult := #HighLeak.Result;
+                  ELSIF #IsDN100 THEN
+                     "DB_WTS_DN100_ManualHMI".HighLeakResult := #HighLeak.Result;
+                  ELSIF #Line = USINT#50 THEN
+                     "DB_WTS_DN50_ManualHMI".HighLeakResult := #HighLeak.Result;
+                  ELSE
+                     "DB_WTS_DN25_ManualHMI".HighLeakResult := #HighLeak.Result;
+                  END_IF;
+                  IF #HighLeak.Result.Status = USINT#1 THEN #ResultCode := 8; END_IF;
+                  #Done := TRUE;
+               END_IF;
+            ELSE #StepError := 5;
+         END_CASE;
+      END_IF;
+      IF #StepError <> 0 THEN
+         #ResultCode := #StepError;
+         #Fault := TRUE;
+         #Done := FALSE;
+      END_IF;
+   END_IF;
+   IF #IsDN100 THEN "DB_WTS_DN100_ManualHMI".AbortRequest := FALSE; END_IF;
+   IF #EmergencyStop OR (#Fault AND (#IsDN100 OR #WasBusy OR #OwnsOutputs)) THEN
+      #ValveRequest[#Inlet] := USINT#2;
+      #ValveRequest[#LeakIsolation] := USINT#0;
+      #ValveRequest[#PurgeIsolation] := SEL(G := #EmergencyStop, IN0 := USINT#0, IN1 := USINT#2);
+      #ValveRequest[#Outlet] := USINT#1;
+      #CoilRequest := USINT#2;
+      #AirRequest := USINT#2;
+   END_IF;
+   IF #IsDN100 THEN
+      IF #Fault THEN
+         #Busy := FALSE;
+         #Done := FALSE;
+         #PressureDropValid := FALSE;
+         IF #ResultCode = 0 THEN #ResultCode := 5; END_IF;
+      ELSIF #Done AND #Busy THEN
+         #Busy := FALSE;
+         #HmiStep := 0;
+      END_IF;
+      "DB_WTS_DN100_ManualHMI".Busy := #Busy;
+      "DB_WTS_DN100_ManualHMI".Done := #Done;
+      "DB_WTS_DN100_ManualHMI".Fault := #Fault;
+      "DB_WTS_DN100_ManualHMI".Step := #HmiStep;
+      "DB_WTS_DN100_ManualHMI".Operation := #Operation;
+      "DB_WTS_DN100_ManualHMI".ResultCode := #ResultCode;
+      "DB_WTS_DN100_ManualHMI".P18Start := #ProofStart;
+      "DB_WTS_DN100_ManualHMI".P18End := #ProofEnd;
+      "DB_WTS_DN100_ManualHMI".PressureDrop := #PressureDrop;
+      "DB_WTS_DN100_ManualHMI".PressureDropValid := #PressureDropValid;
+      RETURN;
+   END_IF;
+   IF #Done OR #Fault OR #EmergencyStop THEN
+      #Busy := FALSE;
+      #HmiStep := 0;
+   END_IF;
+   #OwnsOutputs := #EmergencyStop OR #WasBusy OR #Busy OR
+      (#OwnsOutputs AND #Fault AND NOT (#Closed[#Inlet] AND #Opened[#Outlet]));
+   IF #Line = USINT#50 THEN
+      "DB_WTS_DN50_ManualHMI".Busy := #Busy;
+      "DB_WTS_DN50_ManualHMI".Done := #Done;
+      "DB_WTS_DN50_ManualHMI".Fault := #Fault;
+      "DB_WTS_DN50_ManualHMI".OwnsOutputs := #OwnsOutputs;
+      "DB_WTS_DN50_ManualHMI".Step := #HmiStep;
+      CASE #HmiStep OF
+         10: "DB_WTS_DN50_ManualHMI".Operation := USINT#1;
+         20..26: "DB_WTS_DN50_ManualHMI".Operation := USINT#2;
+         30..38: "DB_WTS_DN50_ManualHMI".Operation := USINT#3;
+         40: "DB_WTS_DN50_ManualHMI".Operation := USINT#4;
+         45..54: "DB_WTS_DN50_ManualHMI".Operation := USINT#5;
+         65..74: "DB_WTS_DN50_ManualHMI".Operation := USINT#6;
+         ELSE "DB_WTS_DN50_ManualHMI".Operation := USINT#0;
+      END_CASE;
+      "DB_WTS_DN50_ManualHMI".ResultCode := #ResultCode;
+      "DB_WTS_DN50_ManualHMI".P13Start := #ProofStart;
+      "DB_WTS_DN50_ManualHMI".P13End := #ProofEnd;
+      "DB_WTS_DN50_ManualHMI".PressureDrop := #PressureDrop;
+      "DB_WTS_DN50_ManualHMI".PressureDropValid := #PressureDropValid;
+   ELSE
+      "DB_WTS_DN25_ManualHMI".Busy := #Busy;
+      "DB_WTS_DN25_ManualHMI".Done := #Done;
+      "DB_WTS_DN25_ManualHMI".Fault := #Fault;
+      "DB_WTS_DN25_ManualHMI".OwnsOutputs := #OwnsOutputs;
+      "DB_WTS_DN25_ManualHMI".Step := #HmiStep;
+      "DB_WTS_DN25_ManualHMI".ResultCode := #ResultCode;
+      "DB_WTS_DN25_ManualHMI".P8Start := #ProofStart;
+      "DB_WTS_DN25_ManualHMI".P8End := #ProofEnd;
+      "DB_WTS_DN25_ManualHMI".PressureDrop := #PressureDrop;
+      "DB_WTS_DN25_ManualHMI".PressureDropValid := #PressureDropValid;
+   END_IF;
+END_FUNCTION_BLOCK
+
+DATA_BLOCK "DB_WTS_DN25_ManualSequence"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+"FB_WTS_BranchManualSequence"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN50_ManualSequence"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+"FB_WTS_BranchManualSequence"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "FB_WTS_DN100_ManualSequence_DB"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+"FB_WTS_BranchManualSequence"
+BEGIN
+END_DATA_BLOCK

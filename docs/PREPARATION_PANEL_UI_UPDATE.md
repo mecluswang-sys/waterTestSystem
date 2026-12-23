@@ -68,7 +68,7 @@
 ### 3. **颜色方案 - 工业标准**
 
 | 状态 | 颜色 | 用途 |
-|------|------|------|
+| ------ | ------ | ------ |
 | 运行中 | 绿色 (#66bb6a) | 设备正在运行 |
 | 停止/关闭 | 红色 (#ff6666) | 设备已停止 |
 | 警告 | 橙色 (#ffa726) | 需要关注的状态 |
@@ -146,7 +146,7 @@
 ## 与实际设备的对应关系
 
 | 实际设备 | 对应面板 | 显示项 |
-|---------|---------|--------|
+| --------- | --------- | -------- |
 | 变频泵 | 左1 | 运行状态、频率、电流、功率 |
 | 进水阀 | 左2 | 状态、开度、控制按钮 |
 | 出水阀 | 左3 | 状态、开度、控制按钮 |
@@ -175,7 +175,7 @@
 
 ## 预览地址
 
-- HTML预览：<http://127.0.0.1:8888/gui_preview_industrial.html>
+- 历史HTML预览：<http://127.0.0.1:8888/archive/legacy-ui-previews/gui_preview_industrial.html>
 - 实际应用：C:\Users\mickey\workspace\4_cpp\1-huanjiang\build\bin\Release\WaterTestSystem.exe
 
 ## 后续改进方向
@@ -190,4 +190,4 @@
 
 - 头文件：`include/gui/PreparationPanel.h`
 - 实现：`src/gui/PreparationPanel.cpp`
-- HTML预览：`gui_preview_industrial.html`
+- 历史HTML预览：`archive/legacy-ui-previews/gui_preview_industrial.html`

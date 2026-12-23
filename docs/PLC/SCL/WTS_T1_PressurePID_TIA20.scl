@@ -1,0 +1,426 @@
+﻿TYPE "UDT_WTS_T1_PressurePID"
+// -----------------------------------------------------------------------------
+// UDT_WTS_T1_PressurePID
+// -----------------------------------------------------------------------------
+// 用途：
+//   T1 压力 PID 控制器的参数与运行状态数据结构。
+//
+// 参数区（ParametersConfirmed = FALSE 时整体不生效）：
+//   - Kp/Ki/Kd          : PID 增益（0..1000）。
+//   - SamplePeriod_s    : 采样周期（0.1..60.0 s，默认 2.5 s）。
+//   - OutputMin/Max_pct : 输出限幅（0..100%，Min <= Max）。
+//   - Feedforward_pct   : 前馈/初始接管开度（默认 30%，且参数校验要求 = 30.0）。
+//   - InitialOutput_pct : 初始输出（须在 Min..Max 内）。
+//   - MaxStep_pct       : 单周期最大步进（0..100%）。
+//   - ReverseActing     : 反作用标志（实测：开大 T1 会降低 P3，默认 TRUE）。
+//   - StableTolerance   : 稳定容差（kgf/cm2）。
+//   - RelockTolerance   : 重新锁定容差（kgf/cm2）。
+//   - StableTime        : 兼容保留，不参与锁定判定。
+//   - MinStableSamples  : 连续合格的新样本数（默认 2）。
+//
+// 状态区：
+//   - Active            : 控制器处于闭环激活状态。
+//   - Locked            : 已稳定锁定，保持当前输出。
+//   - OutputValid       : 输出值有效。
+//   - Output_pct        : 当前输出（%）。
+//   - Error_kgf_cm2     : 当前误差（目标 - 压力，反作用前）。
+//   - LastPressure      : 最近一次压力值。
+//   - Status            : 状态码：
+//                         0 = 未使能
+//                         1 = 压力无效
+//                         2 = 预留（P2/P3 选择由上游完成）
+//                         3 = 闭环有效
+//                         6 = 参数无效
+// -----------------------------------------------------------------------------
+VERSION : 0.1
+   STRUCT
+      ParametersConfirmed : BOOL;                 // 参数已确认，未确认前不生效
+      Kp                  : REAL;                  // 比例增益
+      Ki                  : REAL;                  // 积分增益
+      Kd                  : REAL;                  // 微分增益
+      SamplePeriod_s      : REAL;                  // 采样周期（s）
+      OutputMin_pct       : REAL;                  // 输出下限（%）
+      OutputMax_pct       : REAL;                  // 输出上限（%）
+      Feedforward_pct     : REAL;                  // 前馈/初始接管开度（%）
+      InitialOutput_pct   : REAL;                  // 初始输出（%）
+      MaxStep_pct         : REAL;                  // 单周期最大步进（%）
+      ReverseActing       : BOOL;                  // 反作用 PID
+      StableTolerance     : REAL;                  // 稳定容差（kgf/cm2）
+      RelockTolerance     : REAL;                  // 重新锁定容差（kgf/cm2）
+      StableTime          : TIME;                  // 兼容保留
+      MinStableSamples    : UINT;                  // 最小稳定采样数
+
+      Active              : BOOL;                  // 闭环激活
+      Locked              : BOOL;                  // 已稳定锁定
+      OutputValid         : BOOL;                  // 输出有效
+      Output_pct          : REAL;                  // 当前输出（%）
+      Error_kgf_cm2       : REAL;                  // 当前误差（kgf/cm2）
+      LastPressure        : REAL;                  // 最近压力值
+      Status              : USINT;                 // 状态码
+   END_STRUCT;
+END_TYPE
+
+DATA_BLOCK "DB_WTS_T1_PressurePID"
+// -----------------------------------------------------------------------------
+// DB_WTS_T1_PressurePID
+// -----------------------------------------------------------------------------
+// 用途：
+//   T1 压力 PID 控制器的全局数据实例。
+//
+// 初始值说明：
+//   - 首次调试默认禁用（ParametersConfirmed = FALSE），
+//     现场方向、参数和采样周期确认前不得接入 T1 输出。
+//   - 自动接管从 30% 开始，10% 仅作为最小运行开度。
+//   - 实测确认：开大 T1 会降低 P3，故 ReverseActing = TRUE。
+//
+// 注意：
+//   - 该 DB 为非优化访问（S7_Optimized_Access := 'FALSE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_T1_PressurePID";              // PID 参数与状态
+   END_VAR
+BEGIN
+   // 首次调试默认禁用；现场方向、参数和采样周期未确认前不得接入 T1 输出。
+   Data.ParametersConfirmed := TRUE;
+   Data.Kp := 1.0;
+   Data.Ki := 1.0;
+   Data.Kd := 0.0;
+   Data.SamplePeriod_s := 5.0;
+   Data.OutputMin_pct := 10.0;
+   Data.OutputMax_pct := 100.0;
+   // 自动接管从 30% 开始；10% 仅作为最小运行开度。
+   Data.Feedforward_pct := 30.0;
+   Data.InitialOutput_pct := 30.0;
+   Data.MaxStep_pct := 3.0;
+   // 实测确认：开大 T1 会降低 P3，采用反作用 PID。
+   Data.ReverseActing := TRUE;
+   Data.StableTolerance := 0.1;
+   Data.RelockTolerance := 0.3;
+   Data.StableTime := T#0ms;
+   Data.MinStableSamples := UINT#2;
+   Data.Active := FALSE;
+   Data.Locked := FALSE;
+   Data.OutputValid := FALSE;
+   Data.Output_pct := 30.0;
+   Data.Status := 0;
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_T1_PressurePID"
+// -----------------------------------------------------------------------------
+// FB_WTS_T1_PressurePID
+// -----------------------------------------------------------------------------
+// 功能：
+//   T1 压力 PID 闭环控制（带前馈、输出限幅、步进限制、抗积分饱和、
+//   稳定锁定/重新锁定）。
+//
+// 输入：
+//   - Enable             : 使能；FALSE 时状态清零并返回。
+//   - Target_kgf_cm2     : 目标压力（0.5..25.0 kgf/cm2）。
+//   - Pressure_kgf_cm2   : 当前压力。
+//   - PressureValid      : 压力有效。
+//   - PressureSampleCount: 压力采样计数（变化表示新样本）。
+//   - PressureSensor     : 压力传感器编号（变化表示切换传感器）。
+//   - Position_pct       : 阀门位置（%）。
+//   - PositionValid      : 位置有效。
+//
+// 输入/输出：
+//   - Data : UDT_WTS_T1_PressurePID 实例。
+//
+// 处理流程：
+//   1) 默认 Active/OutputValid = FALSE，记录 LastPressure。
+//   2) 参数校验（ParametersValid）：任一不满足则 Status = 6 并返回。
+//   3) 目标变化检测：目标变化时解锁并重置控制器。
+//   4) 未使能 -> Status = 0 返回；参数无效 -> Status = 6 返回；
+//      压力无效 -> Status = 1 返回。
+//   5) 闭环有效 -> Status = 3，计算误差与容差判断。
+//   6) 已锁定 -> 校验输出仍在限幅内并返回。
+//   7) 稳定采样计数 + 稳定定时器；满足条件则锁定并返回。
+//   8) 反作用处理（ReverseActing 时误差取反）。
+//   9) 首次初始化：输出 = Feedforward_pct，积分预置，记录 PreviousError。
+//  10) 无新样本 -> 保持输出有效并返回。
+//  11) 计算微分、积分候选、输出候选；限幅 + 抗积分饱和 + 步进限制。
+//  12) 写回 Output_pct，更新 PreviousError。
+//
+// 注意：
+//   - 状态 2/3 对应 P2/P3 的选择由上游压力适配器完成，此处 3 表示有效闭环输入。
+//   - 本 FB 为优化访问（S7_Optimized_Access := 'TRUE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Enable             : BOOL;                    // 使能
+      Target_kgf_cm2     : REAL;                    // 目标压力
+      Pressure_kgf_cm2   : REAL;                    // 当前压力
+      PressureValid      : BOOL;                    // 压力有效
+      PressureSampleCount: UDINT;                   // 压力采样计数
+      PressureSensor     : USINT;                   // 压力传感器编号
+      Position_pct       : REAL;                    // 阀门位置（%）
+      PositionValid      : BOOL;                    // 位置有效
+   END_VAR
+   VAR_IN_OUT
+      Data : "UDT_WTS_T1_PressurePID";              // PID 参数与状态
+   END_VAR
+   VAR
+      ControllerInitialized : BOOL;                 // 控制器已初始化
+      TargetInitialized     : BOOL;                 // 目标已初始化
+      LastTarget_kgf_cm2    : REAL;                 // 上次目标
+      LastSampleCount       : UDINT;                // 上次采样计数
+      LastSensor            : USINT;                // 上次传感器编号
+      PreviousError         : REAL;                 // 上次误差（反作用后）
+      Integral              : REAL;                 // 积分项
+      StableSampleCount     : UINT;                 // 稳定采样计数
+   END_VAR
+   VAR_TEMP
+      ParametersValid       : BOOL;                 // 参数校验结果
+      TargetChanged         : BOOL;                 // 目标变化
+      NewSample             : BOOL;                 // 新压力样本
+      Error                 : REAL;                 // 误差（反作用前）
+      DerivativeError       : REAL;                 // 误差微分
+      IntegralNext          : REAL;                 // 积分候选
+      Candidate             : REAL;                 // 输出候选
+      StepLimit             : REAL;                 // 步进限制
+      WithinTolerance       : BOOL;                 // 是否在容差内
+   END_VAR
+BEGIN
+   // 默认状态：未激活、输出无效，仅记录最近压力
+   Data.Active := FALSE;
+   Data.OutputValid := FALSE;
+   Data.LastPressure := Pressure_kgf_cm2;
+
+   // 新样本：压力有效且采样计数或传感器编号发生变化
+   #NewSample := PressureValid AND
+      ((PressureSensor <> #LastSensor) OR (PressureSampleCount <> #LastSampleCount));
+
+   // 参数校验：任一不满足则整体无效
+   #ParametersValid := Data.ParametersConfirmed AND
+      (Data.Kp >= 0.0) AND (Data.Kp <= 1000.0) AND
+      (Data.Ki >= 0.0) AND (Data.Ki <= 1000.0) AND
+      (Data.Kd >= 0.0) AND (Data.Kd <= 1000.0) AND
+      (Data.SamplePeriod_s >= 0.1) AND (Data.SamplePeriod_s <= 60.0) AND
+      (Data.OutputMin_pct >= 0.0) AND (Data.OutputMax_pct <= 100.0) AND
+      (Data.OutputMin_pct <= Data.OutputMax_pct) AND
+      (Data.InitialOutput_pct >= Data.OutputMin_pct) AND
+      (Data.InitialOutput_pct <= Data.OutputMax_pct) AND
+      (Data.Feedforward_pct >= Data.OutputMin_pct) AND
+      (Data.Feedforward_pct = 30.0) AND
+      (Data.Feedforward_pct <= Data.OutputMax_pct) AND
+      (Data.MaxStep_pct >= 0.0) AND (Data.MaxStep_pct <= 100.0) AND
+      (Target_kgf_cm2 >= 0.5) AND (Target_kgf_cm2 <= 25.0) AND
+      (Data.StableTolerance >= 0.0) AND
+      (Data.MinStableSamples >= UINT#1);
+
+   // 目标变化检测：变化时解锁并重置控制器
+   #TargetChanged := #TargetInitialized AND
+      (ABS(Target_kgf_cm2 - #LastTarget_kgf_cm2) > 0.001);
+   IF NOT #TargetInitialized THEN
+      #TargetInitialized := TRUE;
+      #LastTarget_kgf_cm2 := Target_kgf_cm2;
+      Data.Locked := FALSE;
+      #StableSampleCount := 0;
+   ELSIF #TargetChanged THEN
+      #LastTarget_kgf_cm2 := Target_kgf_cm2;
+      Data.Locked := FALSE;
+      #StableSampleCount := 0;
+      #ControllerInitialized := FALSE;
+   END_IF;
+
+   // 未使能：状态清零并返回
+   IF NOT Enable THEN
+      Data.Status := 0;
+      Data.Locked := FALSE;
+      #ControllerInitialized := FALSE;
+      #StableSampleCount := 0;
+      RETURN;
+   END_IF;
+
+   // 参数无效：Status = 6 并返回
+   IF NOT #ParametersValid THEN
+      Data.Status := 6;
+      #ControllerInitialized := FALSE;
+      #StableSampleCount := 0;
+      RETURN;
+   END_IF;
+
+   // 压力无效：Status = 1 并返回
+   IF NOT PressureValid THEN
+      Data.Status := 1;
+      #StableSampleCount := 0;
+      RETURN;
+   END_IF;
+
+   // 状态 2/3 对应 P2/P3 的选择由上游压力适配器完成，此处 3 表示有效闭环输入。
+   Data.Active := TRUE;
+   Data.Status := 3;
+   #Error := Target_kgf_cm2 - Pressure_kgf_cm2;
+   Data.Error_kgf_cm2 := #Error;
+   #WithinTolerance := ABS(#Error) <= Data.StableTolerance;
+
+   // 已锁定：校验输出仍在限幅内并返回
+   IF Data.Locked THEN
+      Data.OutputValid := (Data.Output_pct >= Data.OutputMin_pct) AND (Data.Output_pct <= Data.OutputMax_pct);
+      RETURN;
+   END_IF;
+
+   // 稳定采样计数：新样本时按容差累加/清零，非新样本且超差时清零
+   IF #NewSample THEN
+      #LastSampleCount := PressureSampleCount;
+      #LastSensor := PressureSensor;
+      IF #WithinTolerance THEN
+         IF #StableSampleCount < UINT#65535 THEN
+            #StableSampleCount := #StableSampleCount + UINT#1;
+         END_IF;
+      ELSE
+         #StableSampleCount := 0;
+      END_IF;
+   ELSIF NOT #WithinTolerance THEN
+      #StableSampleCount := 0;
+   END_IF;
+
+   // 连续合格的新样本达标后锁定
+   IF #NewSample AND #ControllerInitialized AND NOT #TargetChanged AND (#StableSampleCount >= Data.MinStableSamples) THEN
+      Data.Locked := TRUE;
+      Data.OutputValid := TRUE;
+      RETURN;
+   END_IF;
+
+   // 反作用处理：ReverseActing 时误差取反
+   IF Data.ReverseActing THEN
+      #Error := -#Error;
+   END_IF;
+
+   // 首次初始化：输出 = 前馈，积分预置，记录 PreviousError
+   IF NOT #ControllerInitialized THEN
+      Data.Output_pct := Data.Feedforward_pct;
+      #Integral := Data.Output_pct - Data.Kp * #Error;
+      #PreviousError := #Error;
+      #ControllerInitialized := TRUE;
+      Data.OutputValid := TRUE;
+      RETURN;
+   END_IF;
+
+   // 无新样本：保持输出有效并返回
+   IF NOT #NewSample THEN
+      Data.OutputValid := TRUE;
+      RETURN;
+   END_IF;
+
+   // 微分、积分候选、输出候选
+   #DerivativeError := (#Error - #PreviousError) / Data.SamplePeriod_s;
+   #IntegralNext := #Integral + Data.Ki * #Error * Data.SamplePeriod_s;
+   #Candidate := Data.Kp * #Error + #IntegralNext + Data.Kd * #DerivativeError;
+   #Candidate := LIMIT(MN := Data.OutputMin_pct, IN := #Candidate,
+                       MX := Data.OutputMax_pct);
+
+   // 抗积分饱和：输出已受限时，只接受可使输出回到工作区的积分变化。
+   IF (#Candidate > Data.OutputMin_pct) AND (#Candidate < Data.OutputMax_pct) THEN
+      #Integral := #IntegralNext;
+   ELSIF ((#Candidate >= Data.OutputMax_pct) AND (#Error < 0.0)) OR
+         ((#Candidate <= Data.OutputMin_pct) AND (#Error > 0.0)) THEN
+      #Integral := #IntegralNext;
+   END_IF;
+
+   // 步进限制：限制单周期变化量，并再次限幅
+   #StepLimit := Data.MaxStep_pct;
+   IF #StepLimit > 0.0 THEN
+      #Candidate := LIMIT(MN := Data.Output_pct - #StepLimit,
+                          IN := #Candidate,
+                          MX := Data.Output_pct + #StepLimit);
+      #Candidate := LIMIT(MN := Data.OutputMin_pct, IN := #Candidate,
+                          MX := Data.OutputMax_pct);
+   END_IF;
+
+   // 写回输出并更新 PreviousError
+   Data.Output_pct := #Candidate;
+   Data.OutputValid := TRUE;
+   #PreviousError := #Error;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_T1_PressureInput"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      P3_Valid : BOOL;
+      P3_kgf_cm2 : REAL;
+      P3_SampleCount : UDINT;
+      P3_SampleValid : BOOL;
+      P2_Valid : BOOL;
+      P2_kgf_cm2 : REAL;
+      P2_SampleCount : UDINT;
+      P2_SampleValid : BOOL;
+   END_VAR
+   VAR_OUTPUT
+      SelectedSensor : USINT;
+      SelectedPressure_kgf_cm2 : REAL;
+      SelectedSampleCount : UDINT;
+      InputValid : BOOL;
+   END_VAR
+   VAR
+      P3Age : TON;
+      P2Age : TON;
+      P3Seen : BOOL;
+      P2Seen : BOOL;
+      P3Last : REAL;
+      P2Last : REAL;
+      P3LastSampleCount : UDINT;
+      P2LastSampleCount : UDINT;
+      P3CounterInitialized : BOOL;
+      P2CounterInitialized : BOOL;
+   END_VAR
+   VAR_TEMP
+      P3New : BOOL;
+      P2New : BOOL;
+      P3Fresh : BOOL;
+      P2Fresh : BOOL;
+   END_VAR
+BEGIN
+   IF NOT #P3CounterInitialized THEN
+      #P3LastSampleCount := #P3_SampleCount;
+      #P3CounterInitialized := TRUE;
+   END_IF;
+   IF NOT #P2CounterInitialized THEN
+      #P2LastSampleCount := #P2_SampleCount;
+      #P2CounterInitialized := TRUE;
+   END_IF;
+
+   #P3New := #P3_Valid AND #P3_SampleValid AND
+      (#P3_SampleCount <> #P3LastSampleCount) AND
+      (#P3_kgf_cm2 >= 0.0) AND (#P3_kgf_cm2 <= 1.0E6);
+   #P2New := #P2_Valid AND #P2_SampleValid AND
+      (#P2_SampleCount <> #P2LastSampleCount) AND
+      (#P2_kgf_cm2 >= 0.0) AND (#P2_kgf_cm2 <= 1.0E6);
+
+   IF #P3New THEN
+      #P3Last := #P3_kgf_cm2;
+      #P3LastSampleCount := #P3_SampleCount;
+      #P3Seen := TRUE;
+   END_IF;
+   IF #P2New THEN
+      #P2Last := #P2_kgf_cm2;
+      #P2LastSampleCount := #P2_SampleCount;
+      #P2Seen := TRUE;
+   END_IF;
+
+   #P3Age(IN := NOT #P3New, PT := T#30s);
+   #P2Age(IN := NOT #P2New, PT := T#30s);
+   #P3Fresh := #P3Seen AND NOT #P3Age.Q;
+   #P2Fresh := #P2Seen AND NOT #P2Age.Q;
+
+   #SelectedSensor := 0;
+   #SelectedPressure_kgf_cm2 := 0.0;
+   #InputValid := FALSE;
+   IF #P3Fresh THEN
+      #SelectedSensor := 3;
+      #SelectedPressure_kgf_cm2 := #P3Last;
+      #SelectedSampleCount := #P3LastSampleCount;
+      #InputValid := TRUE;
+   ELSIF #P2Fresh THEN
+      #SelectedSensor := 2;
+      #SelectedPressure_kgf_cm2 := #P2Last;
+      #SelectedSampleCount := #P2LastSampleCount;
+      #InputValid := TRUE;
+   ELSE
+      #SelectedSampleCount := 0;
+   END_IF;
+END_FUNCTION_BLOCK

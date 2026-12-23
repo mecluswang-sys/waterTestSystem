@@ -1,0 +1,15 @@
+FUNCTION "FC_WTS_HighLeakFail" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      StartPressure : Real;
+      EndPressure : Real;
+      Limit : Real;
+   END_VAR
+   VAR_OUTPUT
+      Drop : Real;
+   END_VAR
+BEGIN
+   #Drop := #StartPressure - #EndPressure;
+   #FC_WTS_HighLeakFail := #Drop > #Limit;
+END_FUNCTION

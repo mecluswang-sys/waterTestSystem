@@ -1,0 +1,1016 @@
+// 大泵压力-频率标定表；CalibrationConfirmed 为 FALSE 时映射函数拒绝给出频率。
+DATA_BLOCK "DB_WTS_LargePumpMap30"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      CalibrationConfirmed : BOOL;
+      PointCount : INT;
+      Pressure_kgf_cm2 : ARRAY[0..48] OF REAL;
+      Frequency_Hz : ARRAY[0..48] OF REAL;
+   END_VAR
+BEGIN
+   // 操作8仅使用经确认的相邻点插值结果；低于最小点或单调性错误仍拒绝。
+   CalibrationConfirmed := TRUE;
+   PointCount := 8;
+   Pressure_kgf_cm2[0] := 0.15;
+   Frequency_Hz[0] := 5.0;
+   Pressure_kgf_cm2[1] := 0.90;
+   Frequency_Hz[1] := 10.0;
+   Pressure_kgf_cm2[2] := 2.13;
+   Frequency_Hz[2] := 15.0;
+   Pressure_kgf_cm2[3] := 3.88;
+   Frequency_Hz[3] := 20.0;
+   Pressure_kgf_cm2[4] := 6.19;
+   Frequency_Hz[4] := 25.0;
+   Pressure_kgf_cm2[5] := 8.76;
+   Frequency_Hz[5] := 30.0;
+   Pressure_kgf_cm2[6] := 12.03;
+   Frequency_Hz[6] := 35.0;
+   Pressure_kgf_cm2[7] := 15.79;
+   Frequency_Hz[7] := 40.0;
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_SmallPumpMap30"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      CalibrationConfirmed : BOOL;
+      PointCount : INT;
+      Pressure_kgf_cm2 : ARRAY[0..48] OF REAL;
+      Frequency_Hz : ARRAY[0..48] OF REAL;
+   END_VAR
+BEGIN
+   CalibrationConfirmed := FALSE;
+   PointCount := 0;
+   Frequency_Hz[0] := 0.0;
+END_DATA_BLOCK
+
+// 按相邻标定点线性插值；输入范围、点序和频率单调性均需有效。
+FUNCTION "FC_WTS_PumpMap" : REAL
+VERSION : 0.1
+   VAR_INPUT
+      TargetPressure_kgf_cm2 : REAL;
+      SmallPump : BOOL;
+   END_VAR
+   VAR_OUTPUT
+      Valid : BOOL;
+   END_VAR
+   VAR_TEMP
+      Index : INT;
+      Count : INT;
+      Pressure : REAL;
+      Frequency : REAL;
+      PreviousPressure : REAL;
+      PreviousFrequency : REAL;
+      Ratio : REAL;
+   END_VAR
+BEGIN
+   #Valid := FALSE;
+   #FC_WTS_PumpMap := 0.0;
+   IF #SmallPump THEN
+      IF NOT "DB_WTS_SmallPumpMap30".CalibrationConfirmed THEN RETURN; END_IF;
+      #Count := "DB_WTS_SmallPumpMap30".PointCount;
+   ELSE
+      IF NOT "DB_WTS_LargePumpMap30".CalibrationConfirmed THEN RETURN; END_IF;
+      #Count := "DB_WTS_LargePumpMap30".PointCount;
+   END_IF;
+   IF (#Count < 2) OR (#Count > 49) THEN
+      RETURN;
+   END_IF;
+   IF NOT ((#TargetPressure_kgf_cm2 >= 0.5) AND (#TargetPressure_kgf_cm2 <= 25.0)) THEN
+      RETURN;
+   END_IF;
+   #PreviousPressure := -1.0;
+   #PreviousFrequency := -1.0;
+   FOR #Index := 0 TO #Count - 1 DO
+      IF #SmallPump THEN
+         #Pressure := "DB_WTS_SmallPumpMap30".Pressure_kgf_cm2[#Index];
+         #Frequency := "DB_WTS_SmallPumpMap30".Frequency_Hz[#Index];
+      ELSE
+         #Pressure := "DB_WTS_LargePumpMap30".Pressure_kgf_cm2[#Index];
+         #Frequency := "DB_WTS_LargePumpMap30".Frequency_Hz[#Index];
+      END_IF;
+      IF NOT ((#Pressure >= 0.0) AND (#Pressure <= 25.0) AND (#Pressure > #PreviousPressure) AND
+              (#Frequency >= 0.0) AND (#Frequency <= 50.0) AND (#Frequency > #PreviousFrequency)) THEN
+         #Valid := FALSE;
+         #FC_WTS_PumpMap := 0.0;
+         RETURN;
+      END_IF;
+      IF (#Index > 0) AND (#TargetPressure_kgf_cm2 >= #PreviousPressure) AND (#TargetPressure_kgf_cm2 <= #Pressure) THEN
+         #Ratio := (#TargetPressure_kgf_cm2 - #PreviousPressure) / (#Pressure - #PreviousPressure);
+         #FC_WTS_PumpMap := #PreviousFrequency + #Ratio * (#Frequency - #PreviousFrequency);
+         #Valid := TRUE;
+      END_IF;
+      #PreviousPressure := #Pressure;
+      #PreviousFrequency := #Frequency;
+   END_FOR;
+   IF #TargetPressure_kgf_cm2 > #PreviousPressure THEN
+      #FC_WTS_PumpMap := #PreviousFrequency;
+      #Valid := TRUE;
+   END_IF;
+END_FUNCTION
+
+FUNCTION "FC_WTS_LargePumpMap" : REAL
+VERSION : 0.1
+   VAR_INPUT
+      TargetPressure_kgf_cm2 : REAL;
+   END_VAR
+   VAR_OUTPUT
+      Valid : BOOL;
+   END_VAR
+BEGIN
+   #FC_WTS_LargePumpMap := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #TargetPressure_kgf_cm2, SmallPump := FALSE, Valid => #Valid);
+END_FUNCTION
+
+// PC 专用通信区：Buffer 内承载 PLC 快照与 PC 请求，不与 HMI 命令区共用。
+DATA_BLOCK "DB_WTS_PC_Overview"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Buffer : ARRAY[0..539] OF BYTE;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_LargePumpPCRequest"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      Start : Bool;
+      Stop : Bool;
+      TargetPressure : Real;
+      PumpIndex : INT := 1;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+// 快照多字节字段统一按大端序读写；以下函数复用同一字节布局。
+FUNCTION "FC_WTS_PC_PutDWord" : Void
+   VAR_INPUT
+      Offset : INT;
+      Value : DWORD;
+   END_VAR
+BEGIN
+   "DB_WTS_PC_Overview".Buffer[#Offset] := DWORD_TO_BYTE(SHR(IN := #Value, N := 24));
+   "DB_WTS_PC_Overview".Buffer[#Offset + 1] := DWORD_TO_BYTE(SHR(IN := #Value, N := 16));
+   "DB_WTS_PC_Overview".Buffer[#Offset + 2] := DWORD_TO_BYTE(SHR(IN := #Value, N := 8));
+   "DB_WTS_PC_Overview".Buffer[#Offset + 3] := DWORD_TO_BYTE(#Value);
+END_FUNCTION
+
+FUNCTION "FC_WTS_PC_GetDWord" : DWORD
+   VAR_INPUT
+      Offset : INT;
+   END_VAR
+BEGIN
+   #FC_WTS_PC_GetDWord := SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset]), N := 24) OR
+      SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset + 1]), N := 16) OR
+      SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset + 2]), N := 8) OR
+      BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[#Offset + 3]);
+END_FUNCTION
+
+FUNCTION "FC_WTS_PC_PutReal" : Void
+{ S7_Optimized_Access := 'FALSE' }
+   VAR_INPUT
+      Offset : INT;
+      Value : REAL;
+   END_VAR
+   VAR_TEMP
+      RealValue : REAL;
+      Bits AT RealValue : DWORD;
+   END_VAR
+BEGIN
+   #RealValue := #Value;
+   "FC_WTS_PC_PutDWord"(Offset := #Offset, Value := #Bits);
+END_FUNCTION
+
+FUNCTION "FC_WTS_PC_PutSplitReal" : Void
+{ S7_Optimized_Access := 'FALSE' }
+   VAR_INPUT
+      Offset : INT;
+      Value : REAL;
+   END_VAR
+   VAR_TEMP
+      RealValue : REAL;
+      Bits AT RealValue : DWORD;
+   END_VAR
+BEGIN
+   #RealValue := #Value;
+   "DB_WTS_PC_Overview".Buffer[#Offset] := DWORD_TO_BYTE(SHR(IN := #Bits, N := 24));
+   "DB_WTS_PC_Overview".Buffer[#Offset + 1] := DWORD_TO_BYTE(SHR(IN := #Bits, N := 16));
+   "DB_WTS_PC_Overview".Buffer[#Offset + 8] := DWORD_TO_BYTE(SHR(IN := #Bits, N := 8));
+   "DB_WTS_PC_Overview".Buffer[#Offset + 9] := DWORD_TO_BYTE(#Bits);
+END_FUNCTION
+
+FUNCTION "FC_WTS_PC_PutSensor" : Void
+   VAR_INPUT
+      Index : INT;
+      Kind : USINT;
+      Data : "UDT_WTS_SensorEngineering";
+   END_VAR
+   VAR_TEMP
+      Offset : INT;
+      Value : REAL;
+   END_VAR
+BEGIN
+   #Offset := 16 + #Index * 8;
+   #Value := #Data.Pressure_kgf_cm2;
+   IF #Kind = 2 THEN
+      #Value := #Data.Temperature_C;
+   ELSIF #Kind = 3 THEN
+      #Value := #Data.Flow_m3h;
+   END_IF;
+   "FC_WTS_PC_PutReal"(Offset := #Offset, Value := #Value);
+   "DB_WTS_PC_Overview".Buffer[#Offset + 4] := BOOL_TO_BYTE(#Data.Valid);
+   "DB_WTS_PC_Overview".Buffer[#Offset + 5] := USINT_TO_BYTE(#Data.ErrorCode);
+END_FUNCTION
+
+// PC 总览桥接：处理一条带序号请求，并周期发布一份一致性快照。
+FUNCTION_BLOCK "FB_WTS_PC_Overview"
+{ S7_Optimized_Access := 'FALSE' }
+   VAR_INPUT
+      ManualControlAllowed : BOOL;
+      PumpMappingValid : BOOL;
+      LargePumpPIDLocked : BOOL;
+      T1PIDHolding : BOOL;
+      LargePumpPIDActive : BOOL;
+      LargePumpLockedFrequency_Hz : REAL;
+      DN25StoppedValve : INT;
+      DN50StoppedValve : INT;
+      PumpInhibit : BOOL;
+   END_VAR
+   VAR_OUTPUT
+      PumpStartRequest : ARRAY[0..1] OF BOOL;
+      PumpFrequencyRequest_Hz : ARRAY[0..1] OF REAL;
+      PumpFrequencyApplyRequest : ARRAY[0..1] OF BOOL; // 每次 PC 设定频率生成的单扫描应用脉冲
+      PumpAutoRequest : BOOL;
+      PumpTargetPressure_kgf_cm2 : REAL;
+      HighPressureTarget : REAL;
+      LowPressureTarget : REAL;
+      HighLimit : REAL;
+      DN25TargetVersion : UDINT;
+      AcceptedRecipeLine : INT;
+      DN50HighPressureTarget : REAL;
+      DN50LowPressureTarget : REAL;
+      DN50HighLimit : REAL;
+      DN50TargetVersion : UDINT;
+      DN100HighPressureTarget : REAL;
+      DN100LowPressureTarget : REAL;
+      DN100HighLimit : REAL;
+      Measure : Array[1..3] of "WTS_MRecipe";
+      DN100TargetVersion : UDINT;
+   END_VAR
+   VAR
+      Initialized : BOOL;
+      PreviousManualControlAllowed : BOOL;
+      LastRequest : DWORD;
+      Ack : DWORD;
+      Revision : UDINT;
+      ResultCode : BYTE;
+      Pending : BOOL;
+      PendingValve : INT;
+      PendingTarget : USINT;
+      BlockedMove : BOOL;
+      BlockedSequence : DWORD;
+      ResetPulse : BOOL;
+      PublishTimer : TON;
+      PublishTimerEnable : BOOL := TRUE;
+      PumpStartState : ARRAY[0..1] OF BOOL;
+      PumpFrequencyState_Hz : ARRAY[0..1] OF REAL;
+      PumpAutoState : BOOL;
+      PumpWasInhibited : BOOL;
+      InhibitedRequest : BOOL;
+      InhibitedSequence : DWORD;
+      PumpTargetState_kgf_cm2 : REAL;
+      LifetimeSelectedDevice : USInt;
+      DN100PresetRetryPulse : BOOL;
+   END_VAR
+   VAR_TEMP
+      Index : INT;
+      Group : INT;
+      Offset : INT;
+      Device : INT;
+      Operation : BYTE;
+      Sequence : DWORD;
+      Bits : DWORD;
+      Value AT Bits : REAL;
+      HighBits : DWORD;
+      HighTarget AT HighBits : REAL;
+      LowBits : DWORD;
+      LowTarget AT LowBits : REAL;
+      HighLimitBits : DWORD;
+      RequestedHighLimit AT HighLimitBits : REAL;
+      ProofLimitBits : DWORD;
+      ProofLimit AT ProofLimitBits : REAL;
+      LowLimitBits : DWORD;
+      LowLimit AT LowLimitBits : REAL;
+      MeasureIndex : INT;
+      MeasureTagged : BOOL;
+      LifetimeJob : UDINT;
+      LifetimeStart : UDINT;
+      LifetimeInterval : UDINT;
+      LifetimeFlowEvery : UDINT;
+      LifetimeTarget : UDINT;
+      ControlModeChanged : BOOL;
+      RegValve : "UDT_WTS_RegValveEngineering";
+      DN100AutoPressureStage : BOOL;
+      PresetStage : BOOL;
+      LowPresetStage : BOOL;
+      ManualLeakPressureStage : BOOL;
+      PresetMinHz : REAL;
+      PresetMaxHz : REAL;
+      PresetSignalSpan : REAL;
+      AutoPumpIndex : INT;
+      AutoPumpAppliedValid : BOOL;
+      AutoPumpApplied_mA : REAL;
+      LargePumpMapValid : BOOL;
+      LargePumpMappedFrequency_Hz : REAL;
+      PublishPumpAuto : BOOL;
+      PublishPumpTarget : REAL;
+      PublishRunID : UDINT;
+      PublishRunState : INT;
+      PublishRunSubStep : INT;
+      PublishRunResult : INT;
+      PublishRunLine : BYTE;
+   END_VAR
+   BEGIN
+   // PC 最后写入 Buffer[392..395] 作为整条请求的提交序号；必须每次扫描读取，
+   // 否则 VAR_TEMP.Sequence 保持初值 0，PLC 永远不会进入请求处理/应答分支。
+   #Sequence := "FC_WTS_PC_GetDWord"(Offset := 392);
+   #InhibitedRequest := #PumpInhibit;
+   // 小泵 Pump1=AO2/Q0.0/I0.0；大泵 Pump2=AO1/Q0.1/I0.1。
+   #PumpFrequencyApplyRequest[0] := FALSE;
+   #PumpFrequencyApplyRequest[1] := FALSE;
+   IF NOT #PumpInhibit AND #PumpMappingValid THEN
+      #AutoPumpIndex := "DB_WTS_LargePumpPCRequest".PumpIndex;
+      #AutoPumpAppliedValid := SEL(G := #AutoPumpIndex = 0,
+         IN0 := "DB_WTS_VFD_ManualAO".Data.LargeAppliedValid, IN1 := "DB_WTS_VFD_ManualAO".Data.SmallAppliedValid);
+      #AutoPumpApplied_mA := SEL(G := #AutoPumpIndex = 0,
+         IN0 := "DB_WTS_VFD_ManualAO".Data.LargeApplied_mA, IN1 := "DB_WTS_VFD_ManualAO".Data.SmallApplied_mA);
+      #DN100AutoPressureStage := ("DB_WTS_DN100_AutoTest".State >= 2) AND ("DB_WTS_DN100_AutoTest".State <= 10);
+      #PresetStage := FALSE;
+      #LowPresetStage := FALSE;
+      #ManualLeakPressureStage := FALSE;
+      #PresetMinHz := 0.0;
+      #PresetMaxHz := 0.0;
+      IF #DN100AutoPressureStage THEN
+         #LowPresetStage := ("DB_WTS_DN100_AutoTest".State = 6) AND ("DB_WTS_DN100_AutoTest".SubStep = 20);
+         #PresetStage := #LowPresetStage;
+         #PresetMinHz := "DB_WTS_DN100_AutoTest".Recipe.MinHz;
+         #PresetMaxHz := "DB_WTS_DN100_AutoTest".Recipe.MaxHz;
+         IF "DB_WTS_DN100_AutoTest".State <= 5 THEN
+            #Value := "DB_WTS_DN100_AutoTest".Recipe.HighPressureTarget;
+         ELSIF ("DB_WTS_DN100_AutoTest".State = 6) AND ("DB_WTS_DN100_AutoTest".SubStep < 20) THEN
+            #Value := -1.0;
+         ELSE
+            #Value := "DB_WTS_DN100_AutoTest".Recipe.LowPressureTarget;
+         END_IF;
+      ELSIF ("DB_WTS_DN25_AutoTest".State >= 2) AND ("DB_WTS_DN25_AutoTest".State <= 10) THEN
+         #LowPresetStage := ("DB_WTS_DN25_AutoTest".State = 6) AND ("DB_WTS_DN25_AutoTest".SubStep = 20);
+         #PresetStage := #LowPresetStage;
+         #PresetMinHz := "DB_WTS_DN25_AutoTest".Recipe.MinHz;
+         #PresetMaxHz := "DB_WTS_DN25_AutoTest".Recipe.MaxHz;
+         IF "DB_WTS_DN25_AutoTest".State <= 5 THEN
+            #Value := "DB_WTS_DN25_AutoTest".Recipe.HighPressureTarget;
+         ELSIF ("DB_WTS_DN25_AutoTest".State = 6) AND ("DB_WTS_DN25_AutoTest".SubStep < 20) THEN
+            #Value := -1.0;
+         ELSE
+            #Value := "DB_WTS_DN25_AutoTest".Recipe.LowPressureTarget;
+         END_IF;
+      ELSIF ("DB_WTS_DN50_AutoTest".State >= 2) AND ("DB_WTS_DN50_AutoTest".State <= 10) THEN
+         #LowPresetStage := ("DB_WTS_DN50_AutoTest".State = 6) AND ("DB_WTS_DN50_AutoTest".SubStep = 20);
+         #PresetStage := #LowPresetStage;
+         #PresetMinHz := "DB_WTS_DN50_AutoTest".Recipe.MinHz;
+         #PresetMaxHz := "DB_WTS_DN50_AutoTest".Recipe.MaxHz;
+         IF "DB_WTS_DN50_AutoTest".State <= 5 THEN
+            #Value := "DB_WTS_DN50_AutoTest".Recipe.HighPressureTarget;
+         ELSIF ("DB_WTS_DN50_AutoTest".State = 6) AND ("DB_WTS_DN50_AutoTest".SubStep < 20) THEN
+            #Value := -1.0;
+         ELSE
+            #Value := "DB_WTS_DN50_AutoTest".Recipe.LowPressureTarget;
+         END_IF;
+      ELSE
+         #Value := -1.0;
+         IF (#AutoPumpIndex = 1) AND "FB_WTS_LargePumpPressureSequence_DB".Ready THEN
+            IF "DB_WTS_DN100_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN100_ManualHMI".Step) AND
+               ("DB_WTS_DN100_ManualHMI".Step <> 45) AND ("DB_WTS_DN100_ManualHMI".Step <> 65) THEN
+               #Value := "FB_WTS_DN100_ManualSequence_DB".LeakTarget;
+               #PresetMinHz := "DB_WTS_DN100_AutoOB1".Candidate.MinHz;
+               #PresetMaxHz := "DB_WTS_DN100_AutoOB1".Candidate.MaxHz;
+            ELSIF "DB_WTS_DN25_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN25_ManualHMI".Step) AND
+               ("DB_WTS_DN25_ManualHMI".Step <> 45) AND ("DB_WTS_DN25_ManualHMI".Step <> 65) THEN
+               #Value := "DB_WTS_DN25_ManualSequence".LeakTarget;
+               #PresetMinHz := "DB_WTS_DN25_AutoOB1".Candidate.MinHz;
+               #PresetMaxHz := "DB_WTS_DN25_AutoOB1".Candidate.MaxHz;
+            ELSIF "DB_WTS_DN50_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN50_ManualHMI".Step) AND
+               ("DB_WTS_DN50_ManualHMI".Step <> 45) AND ("DB_WTS_DN50_ManualHMI".Step <> 65) THEN
+               #Value := "DB_WTS_DN50_ManualSequence".LeakTarget;
+               #PresetMinHz := "DB_WTS_DN50_AutoOB1".Candidate.MinHz;
+               #PresetMaxHz := "DB_WTS_DN50_AutoOB1".Candidate.MaxHz;
+            END_IF;
+            #ManualLeakPressureStage := #Value >= 0.5;
+            #PresetStage := #ManualLeakPressureStage;
+         END_IF;
+      END_IF;
+      IF (#Value >= 0.5) AND (#Value <= 25.0) AND
+         (NOT #PumpAutoState OR (ABS(#Value - #PumpTargetState_kgf_cm2) > 0.0001)) THEN
+         #LargePumpMappedFrequency_Hz := "FC_WTS_PumpMap"(
+            TargetPressure_kgf_cm2 := #Value, SmallPump := #AutoPumpIndex = 0, Valid => #LargePumpMapValid);
+         IF #LargePumpMapValid AND
+            (NOT (#DN100AutoPressureStage OR #PresetStage) OR
+             ((#LargePumpMappedFrequency_Hz >= #PresetMinHz) AND
+              (#LargePumpMappedFrequency_Hz <= #PresetMaxHz))) THEN
+            #PumpAutoState := TRUE;
+            #PumpTargetState_kgf_cm2 := #Value;
+            #PumpFrequencyState_Hz[#AutoPumpIndex] := #LargePumpMappedFrequency_Hz;
+            #PumpFrequencyRequest_Hz[#AutoPumpIndex] := #LargePumpMappedFrequency_Hz;
+            #PumpFrequencyApplyRequest[#AutoPumpIndex] := TRUE;
+         END_IF;
+      END_IF;
+      IF #ManualLeakPressureStage AND #PumpAutoState AND (ABS(#Value - #PumpTargetState_kgf_cm2) <= 0.0001) THEN
+         "DB_WTS_LargePumpPCRequest".TargetPressure := #Value;
+      END_IF;
+        IF #PresetStage AND
+         (#Value >= 0.5) AND (#Value <= 25.0) AND
+         NOT "DB_WTS_VFD_ManualAO".Data.WritePending AND NOT "DB_WTS_VFD_ManualAO".Data.AOWriteBusy AND
+         NOT #PumpFrequencyApplyRequest[#AutoPumpIndex] AND NOT #DN100PresetRetryPulse THEN
+         #LargePumpMappedFrequency_Hz := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #Value, SmallPump := #AutoPumpIndex = 0, Valid => #LargePumpMapValid);
+         #PresetSignalSpan := #LargePumpMappedFrequency_Hz * 16.0 / 50.0;
+         IF #LargePumpMapValid AND
+            (#LargePumpMappedFrequency_Hz >= #PresetMinHz) AND
+            (#LargePumpMappedFrequency_Hz <= #PresetMaxHz) AND
+            (NOT #AutoPumpAppliedValid OR
+             "DB_WTS_VFD_ManualAO".Data.WriteBlocked OR "DB_WTS_VFD_ManualAO".Data.WriteFault OR
+             (ABS(#AutoPumpApplied_mA - (4.0 + #PresetSignalSpan)) >
+                SEL(G := #LowPresetStage, IN0 := 0.001, IN1 := #PresetSignalSpan * 0.01))) THEN
+            #PumpFrequencyState_Hz[#AutoPumpIndex] := #LargePumpMappedFrequency_Hz;
+            #PumpFrequencyRequest_Hz[#AutoPumpIndex] := #LargePumpMappedFrequency_Hz;
+            #PumpFrequencyApplyRequest[#AutoPumpIndex] := TRUE;
+         END_IF;
+      END_IF;
+      #DN100PresetRetryPulse := #PumpFrequencyApplyRequest[#AutoPumpIndex];
+   END_IF;
+   // 手动/自动交接时清除桥接持有的瞬时命令，避免旧命令跨模式残留。
+   #ControlModeChanged := NOT #Initialized OR
+      (#ManualControlAllowed <> #PreviousManualControlAllowed);
+   IF #ControlModeChanged THEN
+      FOR #Index := 1 TO 3 DO
+         IF ((#Index <> 3) OR NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs) AND
+            ((#Index <> 1) OR NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs) AND
+            ((#Index <> 2) OR NOT "DB_WTS_DN50_ManualHMI".OwnsOutputs) THEN
+            "DB_WTS_SR40_ValveControl".Data.AirCommand[#Index] := FALSE;
+         END_IF;
+      END_FOR;
+   END_IF;
+   IF #ControlModeChanged THEN
+      IF NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs THEN
+         "DB_WTS_HMI_DN25".OutputCommand := FALSE;
+      END_IF;
+      IF NOT "DB_WTS_DN50_ManualHMI".OwnsOutputs THEN
+         "DB_WTS_HMI_DN50".OutputCommand := FALSE;
+      END_IF;
+      IF NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs THEN
+         "DB_WTS_HMI_DN100".OutputCommand := FALSE;
+      END_IF;
+   END_IF;
+   FOR #Index := 1 TO 15 DO
+      IF #ManualControlAllowed OR #PreviousManualControlAllowed THEN
+         "DB_WTS_SR40_ValveControl".Data.ResetFault[#Index] := FALSE;
+         IF #ControlModeChanged AND ((#Index < 12) OR NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs) AND
+            ((#Index < 6) OR (#Index > 8) OR NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs) AND
+            ((#Index < 9) OR (#Index > 11) OR NOT "DB_WTS_DN50_ManualHMI".OwnsOutputs) THEN
+            "DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;
+         END_IF;
+      END_IF;
+   END_FOR;
+   IF #ControlModeChanged THEN
+      #LastRequest := #Sequence;
+      #Ack := #Sequence;
+      #ResultCode := BYTE#1;
+      #Pending := FALSE;
+      #ResetPulse := FALSE;
+      #Initialized := TRUE;
+   ELSIF #ResetPulse THEN
+      #ResetPulse := FALSE;
+   // 一个邮箱只处理一条待确认阀命令；收到反馈后再完成应答。
+   ELSIF #Pending THEN
+      #Pending := FALSE;
+      #Ack := #LastRequest;
+      #ResultCode := BYTE#3;
+      IF NOT #ManualControlAllowed THEN
+         #ResultCode := BYTE#1;
+      ELSIF "DB_WTS_DN100_ManualHMI".OwnsOutputs AND (#PendingValve >= 12) THEN
+         #ResultCode := BYTE#3;
+      ELSIF "DB_WTS_DN25_ManualHMI".OwnsOutputs AND (#PendingValve >= 6) AND (#PendingValve <= 8) THEN
+         #ResultCode := BYTE#3;
+      ELSIF "DB_WTS_DN50_ManualHMI".OwnsOutputs AND (#PendingValve >= 9) AND (#PendingValve <= 11) THEN
+         #ResultCode := BYTE#3;
+      ELSIF (#PendingValve = #DN25StoppedValve) OR (#PendingValve = #DN50StoppedValve) THEN
+         #ResultCode := BYTE#3;
+      ELSE
+         #ResultCode := "FC_WTS_SR40_ManualValveStatus"(ValveIndex := #PendingValve, CheckFault := TRUE);
+         IF #ResultCode = BYTE#0 THEN
+            "DB_WTS_SR40_ValveControl".Data.Command[#PendingValve] := #PendingTarget;
+         END_IF;
+      END_IF;
+   ELSIF #Sequence <> #LastRequest THEN
+      #LastRequest := #Sequence;
+      #Operation := "DB_WTS_PC_Overview".Buffer[386];
+      #Device := BYTE_TO_INT("DB_WTS_PC_Overview".Buffer[387]);
+      #Bits := "FC_WTS_PC_GetDWord"(Offset := 388);
+      #ResultCode := BYTE#2;
+      #Group := -1;
+      IF ((#Operation = BYTE#1) OR (#Operation = BYTE#2)) AND
+         (#Device >= 1) AND (#Device <= 15) THEN
+         #Group := 0;
+         IF #Device >= 12 THEN
+            #Group := 3;
+         ELSIF #Device >= 9 THEN
+            #Group := 2;
+         ELSIF #Device >= 6 THEN
+            #Group := 1;
+         END_IF;
+      ELSIF (#Operation = BYTE#3) AND (#Device >= 1) AND (#Device <= 7) THEN
+         #Group := #Device / 2;
+      ELSIF ((#Operation = BYTE#4) OR (#Operation = BYTE#5) OR (#Operation = BYTE#8)) AND
+         (#Device >= 1) AND (#Device <= 2) THEN
+         #Group := 0;
+      ELSIF (#Operation = BYTE#6) AND (#Device >= 1) AND (#Device <= 3) THEN
+         #Group := #Device;
+      ELSIF (#Operation = BYTE#9) AND (#Device = 25) THEN
+         #Group := 1;
+      ELSIF (#Operation = BYTE#9) AND (#Device = 100) THEN
+         #Group := 3;
+      ELSIF ((#Operation = BYTE#9) OR (#Operation = BYTE#11) OR
+             (#Operation = BYTE#13)) AND (#Device = 50) THEN
+         #Group := 2;
+      ELSIF (#Operation = BYTE#11) AND ((#Device = 25) OR (#Device = 100)) THEN
+         IF #Device = 25 THEN #Group := 1; ELSE #Group := 3; END_IF;
+      ELSIF (#Operation = BYTE#11) AND (#Device = 1) THEN
+         #Group := 0;
+      ELSIF (#Operation = BYTE#12) AND (#Device = 2) THEN
+         #Group := 0;
+      ELSIF (#Operation = BYTE#13) AND (#Device = 100) THEN
+         #Group := 3;
+      ELSIF (#Operation = BYTE#13) AND (#Device = 25) THEN
+         #Group := 1;
+      ELSIF (#Operation = BYTE#7) AND (#Device = 25) THEN
+         #Group := 1;
+      ELSIF (#Operation = BYTE#7) AND (#Device = 50) THEN
+         #Group := 2;
+      ELSIF (#Operation = BYTE#7) AND (#Device = 100) THEN
+         #Group := 3;
+      END_IF;
+      IF ("DB_WTS_PC_Overview".Buffer[384] <> BYTE#0) OR
+         ("DB_WTS_PC_Overview".Buffer[385] <> BYTE#1) THEN
+         #ResultCode := BYTE#5;
+      ELSIF #Group >= 0 THEN
+         IF (#Operation = BYTE#9) AND (#Bits = DWORD#0) AND
+            ((("DB_WTS_DN100_AutoTest".State <> 0) AND
+              NOT (("DB_WTS_DN100_AutoTest".State >= 14) AND ("DB_WTS_DN100_AutoTest".State <= 17) AND
+                   ("DB_WTS_DN100_AutoTest".SubStep = 90))) OR
+              ("DB_WTS_DN100_AutoTest".SubStep = 20) OR
+              (("DB_WTS_DN25_AutoTest".State <> 0) AND
+               NOT (("DB_WTS_DN25_AutoTest".State >= 14) AND ("DB_WTS_DN25_AutoTest".State <= 17) AND
+                    ("DB_WTS_DN25_AutoTest".SubStep = 90))) OR
+              ("DB_WTS_DN25_AutoTest".SubStep = 20) OR
+              (("DB_WTS_DN50_AutoTest".State <> 0) AND
+               NOT (("DB_WTS_DN50_AutoTest".State >= 14) AND ("DB_WTS_DN50_AutoTest".State <= 17) AND
+                 ("DB_WTS_DN50_AutoTest".SubStep = 90))) OR
+              ("DB_WTS_DN50_AutoTest".SubStep = 20)) THEN
+            #ResultCode := BYTE#3;
+         ELSIF NOT #ManualControlAllowed AND (#Operation <> BYTE#12) AND (#Operation <> BYTE#13) AND
+              NOT ((#Operation = BYTE#9) AND (#Bits = DWORD#0)) THEN
+            #ResultCode := BYTE#1;
+         ELSIF "DB_WTS_DN100_ManualHMI".OwnsOutputs AND
+            ((((#Operation = BYTE#1) OR (#Operation = BYTE#2)) AND (#Device >= 12)) OR
+             ((#Operation = BYTE#6) AND (#Device = 3)) OR
+             ((#Operation = BYTE#7) AND (#Device = 100)) OR (#Operation = BYTE#11)) THEN
+            #ResultCode := BYTE#3;
+         ELSIF "DB_WTS_DN25_ManualHMI".OwnsOutputs AND
+            ((((#Operation = BYTE#1) OR (#Operation = BYTE#2)) AND (#Device >= 6) AND (#Device <= 8)) OR
+             ((#Operation = BYTE#6) AND (#Device = 1)) OR
+             ((#Operation = BYTE#7) AND (#Device = 25)) OR (#Operation = BYTE#11)) THEN
+            #ResultCode := BYTE#3;
+         ELSIF "DB_WTS_DN50_ManualHMI".OwnsOutputs AND
+            ((((#Operation = BYTE#1) OR (#Operation = BYTE#2)) AND (#Device >= 9) AND (#Device <= 11)) OR
+             ((#Operation = BYTE#6) AND (#Device = 2)) OR
+             ((#Operation = BYTE#7) AND (#Device = 50)) OR (#Operation = BYTE#11)) THEN
+            #ResultCode := BYTE#3;
+         ELSIF ("FB_WTS_LargePumpPressureSequence_DB".Busy OR "FB_WTS_LargePumpPressureSequence_DB".Ready) AND
+            ((#Operation = BYTE#11) OR ((#Device = "DB_WTS_LargePumpPCRequest".PumpIndex + 1) AND
+             ((#Operation = BYTE#4) OR (#Operation = BYTE#5) OR (#Operation = BYTE#8)))) THEN
+            #ResultCode := BYTE#3;
+         ELSIF (((#Operation = BYTE#4) OR (#Operation = BYTE#5) OR (#Operation = BYTE#8)) AND (#InhibitedRequest OR NOT #PumpMappingValid)) THEN
+            #ResultCode := BYTE#3;
+         ELSIF (#Operation = BYTE#4) THEN
+            #ResultCode := BYTE#2;
+            // 当前只有 Pump1/小泵有输入映射。
+            IF (#Device >= 1) AND (#Device <= 2) AND ((#Value = 0.0) OR (#Value = 1.0)) THEN
+               #PumpStartState[#Device - 1] := (#Value = 1.0);
+               #PumpStartRequest[#Device - 1] := (#Value = 1.0);
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF (#Operation = BYTE#5) THEN
+            #ResultCode := BYTE#2;
+            // PC 输入为实际频率 0..50 Hz；下游转换为 0..20 mA。
+            IF (#Device >= 1) AND (#Device <= 2) AND (#Value >= 0.0) AND (#Value <= 50.0) THEN
+               #PumpFrequencyState_Hz[#Device - 1] := #Value;
+               #PumpFrequencyRequest_Hz[#Device - 1] := #Value;
+               #PumpFrequencyApplyRequest[#Device - 1] := TRUE;
+               IF #Device = 2 THEN
+                  #PumpAutoState := FALSE;
+               END_IF;
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF (#Operation = BYTE#8) THEN
+            #ResultCode := BYTE#2;
+            IF (#Device = 2) AND (#Value >= 0.5) AND (#Value <= 25.0) THEN
+               #LargePumpMappedFrequency_Hz := "FC_WTS_LargePumpMap"(
+                  TargetPressure_kgf_cm2 := #Value,
+                  Valid => #LargePumpMapValid);
+               IF #LargePumpMapValid THEN
+                  #PumpAutoState := TRUE;
+                  #PumpTargetState_kgf_cm2 := #Value;
+                  #PumpFrequencyState_Hz[1] := #LargePumpMappedFrequency_Hz;
+                  #PumpFrequencyRequest_Hz[1] := #LargePumpMappedFrequency_Hz;
+                  #PumpFrequencyApplyRequest[1] := TRUE;
+                  #ResultCode := BYTE#0;
+               END_IF;
+            END_IF;
+         ELSIF (#Operation = BYTE#11) THEN
+            #LargePumpMapValid := TRUE;
+            IF #Device = 1 THEN
+               #LargePumpMappedFrequency_Hz := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #Value, SmallPump := TRUE, Valid => #LargePumpMapValid);
+            END_IF;
+            IF NOT #PumpInhibit AND #PumpMappingValid THEN
+               IF NOT #LargePumpMapValid THEN
+                  #ResultCode := BYTE#2;
+               ELSE
+                IF #Device = 1 THEN
+                  "DB_WTS_LargePumpPCRequest".PumpIndex := 0;
+                ELSE
+                  "DB_WTS_LargePumpPCRequest".PumpIndex := 1;
+                END_IF;
+                #PumpStartState["DB_WTS_LargePumpPCRequest".PumpIndex] := FALSE;
+                #PumpAutoState := FALSE;
+                "DB_WTS_LargePumpPCRequest".TargetPressure := #Value;
+                "DB_WTS_LargePumpPCRequest".Stop := FALSE;
+                "DB_WTS_LargePumpPCRequest".Start := TRUE;
+                #ResultCode := BYTE#0;
+               END_IF;
+            ELSE
+               #ResultCode := BYTE#3;
+            END_IF;
+         ELSIF (#Operation = BYTE#12) THEN
+            IF (#Device = 2) AND (#Value = 0.0) THEN
+               #PumpStartState["DB_WTS_LargePumpPCRequest".PumpIndex] := FALSE;
+               #PumpAutoState := FALSE;
+               "DB_WTS_LargePumpPCRequest".Start := FALSE;
+               "DB_WTS_LargePumpPCRequest".Stop := TRUE;
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF (#Operation = BYTE#13) THEN
+            IF #Bits = DWORD#0 THEN
+               IF #Device = 25 THEN
+                  "DB_WTS_HMI_DN25".LifeTestAbortRequest := TRUE;
+               ELSIF #Device = 50 THEN
+                  "DB_WTS_HMI_DN50".LifeTestAbortRequest := TRUE;
+               ELSE
+                  "DB_WTS_HMI_DN100".LifeTestAbortRequest := TRUE;
+               END_IF;
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF (#Operation = BYTE#1) OR (#Operation = BYTE#2) THEN
+            IF (#Operation = BYTE#1) AND (#Value = 0.0) THEN
+               "DB_WTS_SR40_ValveControl".Data.Command[#Device] := 0;
+               #ResultCode := BYTE#0;
+            ELSIF (#Operation = BYTE#1) AND #BlockedMove THEN
+               #ResultCode := BYTE#3;
+            ELSIF ((#Operation = BYTE#1) AND ((#Value = 1.0) OR (#Value = 2.0))) OR
+               ((#Operation = BYTE#2) AND (#Value = 0.0)) THEN
+               #ResultCode := BYTE#3;
+               IF "DB_WTS_SR40_ValveControl".Data.Busy[#Device] THEN
+                  #ResultCode := BYTE#4;
+               ELSE
+                  #ResultCode := "FC_WTS_SR40_ManualValveStatus"(ValveIndex := #Device, CheckFault := (#Operation = BYTE#1));
+                  IF #ResultCode = BYTE#0 THEN
+                     "DB_WTS_SR40_ValveControl".Data.Command[#Device] := 0;
+                     IF #Operation = BYTE#2 THEN
+                        "DB_WTS_SR40_ValveControl".Data.ResetFault[#Device] := TRUE;
+                        #ResetPulse := TRUE;
+                     ELSE
+                        #ResultCode := BYTE#3;
+                        #Pending := TRUE;
+                        #PendingValve := #Device;
+                        #PendingTarget := REAL_TO_USINT(#Value);
+                     END_IF;
+                  END_IF;
+               END_IF;
+            END_IF;
+         ELSIF #Operation = BYTE#6 THEN
+            IF (#Value = 0.0) OR (#Value = 1.0) THEN
+               "DB_WTS_SR40_ValveControl".Data.AirCommand[#Device] := (#Value = 1.0);
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF #Operation = BYTE#9 THEN
+            #HighBits := "FC_WTS_PC_GetDWord"(Offset := 448);
+            #LowBits := "FC_WTS_PC_GetDWord"(Offset := 452);
+            #HighLimitBits := "FC_WTS_PC_GetDWord"(Offset := 460);
+            #MeasureTagged := ("FC_WTS_PC_GetDWord"(Offset := 516) = #Sequence);
+            #ProofLimitBits := "FC_WTS_PC_GetDWord"(Offset := 524);
+            #LowLimitBits := "FC_WTS_PC_GetDWord"(Offset := 536);
+            #LifetimeJob := DWORD_TO_UDINT(
+               SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[238]), N := 24) OR
+               SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[239]), N := 16) OR
+               SHL(IN := BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[250]), N := 8) OR
+               BYTE_TO_DWORD("DB_WTS_PC_Overview".Buffer[251]));
+            IF ((#Bits = DWORD#0) OR (#LifetimeJob <> UDINT#0)) AND
+               ("FC_WTS_PC_GetDWord"(Offset := 464) = #Sequence) AND
+               (#HighTarget >= 0.5) AND (#HighTarget <= 25.0) AND
+               (#LowTarget >= 0.5) AND (#LowTarget <= 25.0) AND
+               (#RequestedHighLimit >= 0.0) AND (#RequestedHighLimit <= 25.0) AND
+               (NOT #MeasureTagged OR ((#ProofLimit >= 0.0) AND (#LowLimit >= 0.0) AND
+                  ("FC_WTS_PC_GetDWord"(Offset := 520) <> DWORD#0) AND
+                  ("FC_WTS_PC_GetDWord"(Offset := 528) <> DWORD#0) AND
+                  ("FC_WTS_PC_GetDWord"(Offset := 532) <> DWORD#0))) THEN
+               IF #MeasureTagged THEN
+                  CASE #Device OF
+                     25: #MeasureIndex := 1;
+                     50: #MeasureIndex := 2;
+                     100: #MeasureIndex := 3;
+                  END_CASE;
+                  #Measure[#MeasureIndex].ProofMs := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 520));
+                  #Measure[#MeasureIndex].ProofDropMax := #ProofLimit;
+                  #Measure[#MeasureIndex].HighLeakMs := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 528));
+                  #Measure[#MeasureIndex].LowLeakMs := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 532));
+                  #Measure[#MeasureIndex].LowLimit := #LowLimit;
+               END_IF;
+               IF #Bits <> DWORD#0 THEN
+                  #LifetimeStart := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 468));
+                  #LifetimeInterval := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 472));
+                  #LifetimeFlowEvery := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 476));
+                  #LifetimeTarget := DWORD_TO_UDINT("FC_WTS_PC_GetDWord"(Offset := 396));
+               END_IF;
+               IF #Device = 100 THEN
+                  #DN100HighPressureTarget := #HighTarget;
+                  #DN100LowPressureTarget := #LowTarget;
+                  #DN100HighLimit := #RequestedHighLimit;
+                  IF #Bits <> DWORD#0 THEN
+                     "DB_WTS_DN100_Lifetime".PendingJob := #LifetimeJob;
+                     "DB_WTS_DN100_Lifetime".StartingCount := #LifetimeStart;
+                     "DB_WTS_DN100_Lifetime".EnergizedMs := DWORD_TO_UDINT(#Bits);
+                     "DB_WTS_DN100_Lifetime".CycleIntervalMs := #LifetimeInterval;
+                     "DB_WTS_DN100_Lifetime".FlowCheckEvery := #LifetimeFlowEvery;
+                     "DB_WTS_DN100_Lifetime".TargetOpenCount := #LifetimeTarget;
+                  END_IF;
+                  IF #DN100TargetVersion = UDINT#4294967295 THEN #DN100TargetVersion := UDINT#1;
+                  ELSE #DN100TargetVersion := #DN100TargetVersion + UDINT#1; END_IF;
+               ELSIF #Device = 50 THEN
+                  IF #Bits <> DWORD#0 THEN
+                     "DB_WTS_DN50_Lifetime".PendingJob := #LifetimeJob;
+                     "DB_WTS_DN50_Lifetime".StartingCount := #LifetimeStart;
+                     "DB_WTS_DN50_Lifetime".EnergizedMs := DWORD_TO_UDINT(#Bits);
+                     "DB_WTS_DN50_Lifetime".CycleIntervalMs := #LifetimeInterval;
+                     "DB_WTS_DN50_Lifetime".FlowCheckEvery := #LifetimeFlowEvery;
+                     "DB_WTS_DN50_Lifetime".TargetOpenCount := #LifetimeTarget;
+                  END_IF;
+                  #DN50HighPressureTarget := #HighTarget;
+                  #DN50LowPressureTarget := #LowTarget;
+                  #DN50HighLimit := #RequestedHighLimit;
+                  IF #DN50TargetVersion = UDINT#4294967295 THEN #DN50TargetVersion := UDINT#1;
+                  ELSE #DN50TargetVersion := #DN50TargetVersion + UDINT#1; END_IF;
+               ELSE
+                  #HighPressureTarget := #HighTarget;
+                  #LowPressureTarget := #LowTarget;
+                  #HighLimit := #RequestedHighLimit;
+                  IF #Bits <> DWORD#0 THEN
+                     "DB_WTS_DN25_Lifetime".PendingJob := #LifetimeJob;
+                     "DB_WTS_DN25_Lifetime".StartingCount := #LifetimeStart;
+                     "DB_WTS_DN25_Lifetime".EnergizedMs := DWORD_TO_UDINT(#Bits);
+                     "DB_WTS_DN25_Lifetime".CycleIntervalMs := #LifetimeInterval;
+                     "DB_WTS_DN25_Lifetime".FlowCheckEvery := #LifetimeFlowEvery;
+                     "DB_WTS_DN25_Lifetime".TargetOpenCount := #LifetimeTarget;
+                  END_IF;
+                  IF #DN25TargetVersion = UDINT#4294967295 THEN #DN25TargetVersion := UDINT#1;
+                  ELSE #DN25TargetVersion := #DN25TargetVersion + UDINT#1; END_IF;
+               END_IF;
+               #AcceptedRecipeLine := #Device;
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF #Operation = BYTE#7 THEN
+            IF (#Value = 0.0) OR (#Value = 1.0) THEN
+               CASE #Device OF
+                  25: "DB_WTS_HMI_DN25".OutputCommand := (#Value = 1.0);
+                  50: "DB_WTS_HMI_DN50".OutputCommand := (#Value = 1.0);
+                  100: "DB_WTS_HMI_DN100".OutputCommand := (#Value = 1.0);
+               END_CASE;
+               #ResultCode := BYTE#0;
+            END_IF;
+         ELSIF #Operation = BYTE#3 THEN
+            #ResultCode := BYTE#3;
+            IF (#Device >= 1) AND (#Device <= 7) AND
+               (#Value >= 0.0) AND (#Value <= 100.0) THEN
+               "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[#Device - 1] := #Value;
+               "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[#Device - 1] := TRUE;
+               #ResultCode := BYTE#0;
+            END_IF;
+         END_IF;
+      END_IF;
+      IF NOT #Pending THEN
+         #Ack := #LastRequest;
+      END_IF;
+   END_IF;
+   #PumpWasInhibited := #PumpInhibit;
+   #PreviousManualControlAllowed := #ManualControlAllowed;
+   FOR #Index := 0 TO 1 DO
+      #PumpStartRequest[#Index] := #PumpStartState[#Index];
+      #PumpFrequencyRequest_Hz[#Index] := #PumpFrequencyState_Hz[#Index];
+   END_FOR;
+   #PumpAutoRequest := #PumpAutoState;
+   #PumpTargetPressure_kgf_cm2 := #PumpTargetState_kgf_cm2;
+   // 到时发布一次；下一扫描将 IN 拉低一拍复位 TON，再开始下一周期。
+   // 定时发布完整快照；首尾 revision 由 PC 用于识别发布中的数据帧。
+   #PublishTimer(IN := #PublishTimerEnable, PT := T#100ms);
+   IF #PublishTimerEnable AND #PublishTimer.Q THEN
+      #PublishTimerEnable := FALSE;
+   ELSE
+      IF NOT #PublishTimerEnable THEN
+         #PublishTimerEnable := TRUE;
+      END_IF;
+      RETURN;
+   END_IF;
+   #Revision := #Revision + UDINT#1;
+   "FC_WTS_PC_PutDWord"(Offset := 4, Value := UDINT_TO_DWORD(#Revision));
+   "DB_WTS_PC_Overview".Buffer[0] := BYTE#0;
+   "DB_WTS_PC_Overview".Buffer[1] := BYTE#1;
+   "DB_WTS_PC_Overview".Buffer[2] := BYTE#0;
+   IF #ManualControlAllowed THEN
+      "DB_WTS_PC_Overview".Buffer[2] := BYTE#16#0F;
+   END_IF;
+   FOR #Index := 1 TO 3 DO
+      "FC_WTS_PC_PutSensor"(Index := #Index - 1, Kind := 1, Data := "DB_WTS_Engineering".Pressure[#Index]);
+   END_FOR;
+   FOR #Group := 1 TO 3 DO
+      FOR #Index := 1 TO 5 DO
+         // Pressure 记录在 Buffer 中连续排列：总管 P1..P3 为索引 0..2，
+         // DN25 P4..P8 从索引 3 开始，后续每个 DN 分区各顺延 5 个位置。
+         "FC_WTS_PC_PutSensor"(Index := 2 + (#Group - 1) * 5 + #Index, Kind := 1,
+            Data := "DB_WTS_Engineering".Branch[#Group].Pressure[#Index]);
+      END_FOR;
+      "FC_WTS_PC_PutSensor"(Index := 17 + #Group, Kind := 2, Data := "DB_WTS_Engineering".Branch[#Group].Temperature);
+      "FC_WTS_PC_PutSensor"(Index := 20 + #Group, Kind := 3, Data := "DB_WTS_Engineering".Branch[#Group].Flow);
+   END_FOR;
+   FOR #Index := 1 TO 15 DO
+      #Offset := 208 + (#Index - 1) * 2;
+      "DB_WTS_PC_Overview".Buffer[#Offset] := USINT_TO_BYTE("DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index]);
+      "DB_WTS_PC_Overview".Buffer[#Offset + 1] := USINT_TO_BYTE("DB_WTS_SR40_ValveControl".Data.FaultCode[#Index]);
+      IF NOT "DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN
+         "DB_WTS_PC_Overview".Buffer[#Offset] := BYTE#0;
+      END_IF;
+      "DB_WTS_PC_Overview".Buffer[336 + #Index - 1] := BOOL_TO_BYTE("DB_WTS_SR40_ValveControl".Data.Busy[#Index]);
+   END_FOR;
+   IF "DB_WTS_Engineering".PumpStatusValid THEN
+      "DB_WTS_PC_Overview".Buffer[352] := BOOL_TO_BYTE("DB_WTS_Engineering".PumpRunning[0]);
+      "DB_WTS_PC_Overview".Buffer[353] := BOOL_TO_BYTE("DB_WTS_Engineering".PumpRunning[1]);
+      "DB_WTS_PC_Overview".Buffer[383] := BYTE#3;
+   ELSE
+      "DB_WTS_PC_Overview".Buffer[352] := BYTE#0;
+      "DB_WTS_PC_Overview".Buffer[353] := BYTE#0;
+      "DB_WTS_PC_Overview".Buffer[383] := BYTE#0;
+   END_IF;
+   // 该位只控制泵命令映射，不控制运行状态反馈显示。
+   "DB_WTS_PC_Overview".Buffer[362] := SEL(G := #PumpMappingValid, IN0 := BYTE#0, IN1 := BYTE#3);
+   "FC_WTS_PC_PutReal"(Offset := 354, Value := SEL(G := #PumpMappingValid, IN0 := REAL#0.0, IN1 := #PumpFrequencyState_Hz[0]));
+   "FC_WTS_PC_PutReal"(Offset := 358, Value := SEL(G := #PumpMappingValid, IN0 := REAL#0.0, IN1 := #PumpFrequencyState_Hz[1]));
+   #PublishPumpAuto := #PumpAutoState;
+   #PublishPumpTarget := #PumpTargetState_kgf_cm2;
+   IF ("FB_WTS_LargePumpPressureSequence_DB".Busy OR "FB_WTS_LargePumpPressureSequence_DB".Ready) AND
+      NOT "DB_WTS_LargePumpPCRequest".Stop AND NOT #PumpInhibit THEN
+      #PublishPumpAuto := TRUE;
+      IF ("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN50_AutoTest".State = 0) AND ("DB_WTS_DN100_AutoTest".State = 0) THEN
+         #PublishPumpTarget := "FB_WTS_LargePumpPressureSequence_DB".PIDTarget;
+      END_IF;
+   END_IF;
+   "DB_WTS_PC_Overview".Buffer[371] := BOOL_TO_BYTE(#PublishPumpAuto);
+   "FC_WTS_PC_PutReal"(Offset := 372, Value := #PublishPumpTarget);
+   "DB_WTS_PC_Overview".Buffer[376] := BOOL_TO_BYTE(#LargePumpPIDLocked);
+   "DB_WTS_PC_Overview".Buffer[377] := BOOL_TO_BYTE(#LargePumpPIDActive AND NOT #LargePumpPIDLocked);
+   "FC_WTS_PC_PutReal"(Offset := 378, Value := #LargePumpLockedFrequency_Hz);
+   IF #T1PIDHolding THEN
+      "DB_WTS_PC_Overview".Buffer[382] := BYTE#3;
+   ELSIF #LargePumpPIDActive THEN
+      "DB_WTS_PC_Overview".Buffer[382] := BYTE#2;
+   ELSE
+      "DB_WTS_PC_Overview".Buffer[382] := BYTE#1;
+   END_IF;
+   FOR #Index := 1 TO 3 DO
+      "DB_WTS_PC_Overview".Buffer[362 + #Index] :=
+         BOOL_TO_BYTE("DB_WTS_SR40_ValveControl".Data.AirCommand[#Index]);
+   END_FOR;
+   "DB_WTS_PC_Overview".Buffer[366] := BYTE#16#D1;
+   "DB_WTS_PC_Overview".Buffer[367] := BOOL_TO_BYTE("DB_WTS_HMI_DN25".OutputCommand);
+   "DB_WTS_PC_Overview".Buffer[368] := BYTE#16#D2;
+   "DB_WTS_PC_Overview".Buffer[369] := BOOL_TO_BYTE("DB_WTS_HMI_DN50".OutputCommand);
+   "DB_WTS_PC_Overview".Buffer[370] := BOOL_TO_BYTE("DB_WTS_HMI_DN100".OutputCommand);
+   FOR #Index := 0 TO 6 DO
+      #RegValve := "FC_WTS_RegValveEngineering"(ValveIndex := #Index, InputData := "DB_WTS_RegValveAnalogIO".Data);
+      #Offset := 240 + #Index * 12;
+      "FC_WTS_PC_PutReal"(Offset := #Offset, Value := #RegValve.Command_pct);
+      "FC_WTS_PC_PutReal"(Offset := #Offset + 4, Value := #RegValve.Position_pct);
+      "DB_WTS_PC_Overview".Buffer[#Offset + 8] := BOOL_TO_BYTE(#RegValve.CommandValid);
+      "DB_WTS_PC_Overview".Buffer[#Offset + 9] := BOOL_TO_BYTE(#RegValve.PositionValid);
+   END_FOR;
+   "FC_WTS_PC_PutDWord"(Offset := 400, Value := #Ack);
+   "FC_WTS_PC_PutDWord"(Offset := 416, Value := DWORD#16#44323502);
+   // DN100 寿命测试只读状态（440..447）与状态字（504..507）。
+   "FC_WTS_PC_PutDWord"(Offset := 440, Value := DWORD#16#4C463033);
+   #LifetimeJob := "DB_WTS_DN25_Lifetime".StartedJob;
+   "DB_WTS_PC_Overview".Buffer[262] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 24));
+   "DB_WTS_PC_Overview".Buffer[263] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 16));
+   "DB_WTS_PC_Overview".Buffer[274] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 8));
+   "DB_WTS_PC_Overview".Buffer[275] := DWORD_TO_BYTE(UDINT_TO_DWORD(#LifetimeJob));
+   #LifetimeJob := "DB_WTS_DN50_Lifetime".StartedJob;
+   "DB_WTS_PC_Overview".Buffer[286] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 24));
+   "DB_WTS_PC_Overview".Buffer[287] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 16));
+   "DB_WTS_PC_Overview".Buffer[298] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 8));
+   "DB_WTS_PC_Overview".Buffer[299] := DWORD_TO_BYTE(UDINT_TO_DWORD(#LifetimeJob));
+   #LifetimeJob := "DB_WTS_DN100_Lifetime".StartedJob;
+   "DB_WTS_PC_Overview".Buffer[310] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 24));
+   "DB_WTS_PC_Overview".Buffer[311] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 16));
+   "DB_WTS_PC_Overview".Buffer[322] := DWORD_TO_BYTE(SHR(IN := UDINT_TO_DWORD(#LifetimeJob), N := 8));
+   "DB_WTS_PC_Overview".Buffer[323] := DWORD_TO_BYTE(UDINT_TO_DWORD(#LifetimeJob));
+   "FC_WTS_PC_PutDWord"(Offset := 444, Value := UDINT_TO_DWORD("DB_WTS_DN100_Lifetime".SelectedCount));
+   "DB_WTS_PC_Overview".Buffer[504] := BYTE#0;
+   "DB_WTS_PC_Overview".Buffer[505] := BOOL_TO_BYTE("DB_WTS_DN100_Lifetime".PendingJob <> UDINT#0);
+   "DB_WTS_PC_Overview".Buffer[506] := BOOL_TO_BYTE("DB_WTS_DN100_Lifetime".Active);
+   "DB_WTS_PC_Overview".Buffer[507] := USINT_TO_BYTE("DB_WTS_HMI_DN100".LifeResultCode);
+   "FC_WTS_PC_PutDWord"(Offset := 324, Value := UDINT_TO_DWORD("DB_WTS_DN25_Lifetime".SelectedCount));
+   "DB_WTS_PC_Overview".Buffer[328] :=
+      SHL(IN := BOOL_TO_BYTE("DB_WTS_DN25_Lifetime".PendingJob <> UDINT#0), N := 1) OR
+      SHL(IN := BOOL_TO_BYTE("DB_WTS_DN25_Lifetime".Active), N := 2);
+   "DB_WTS_PC_Overview".Buffer[329] := BYTE#16#D5;
+   "FC_WTS_PC_PutDWord"(Offset := 330, Value := UDINT_TO_DWORD("DB_WTS_DN50_Lifetime".SelectedCount));
+   "DB_WTS_PC_Overview".Buffer[334] :=
+      SHL(IN := BOOL_TO_BYTE("DB_WTS_DN50_Lifetime".PendingJob <> UDINT#0), N := 1) OR
+      SHL(IN := BOOL_TO_BYTE("DB_WTS_DN50_Lifetime".Active), N := 2);
+   "DB_WTS_PC_Overview".Buffer[335] := BYTE#16#D5;
+   "FC_WTS_PC_PutDWord"(Offset := 8, Value := UDINT_TO_DWORD(#DN50TargetVersion));
+   "FC_WTS_PC_PutReal"(Offset := 12, Value := #DN50HighPressureTarget);
+   "FC_WTS_PC_PutSplitReal"(Offset := 22, Value := #DN50LowPressureTarget);
+   "FC_WTS_PC_PutSplitReal"(Offset := 38, Value := 0.0);
+   "FC_WTS_PC_PutSplitReal"(Offset := 54, Value := #DN50HighLimit);
+   "FC_WTS_PC_PutDWord"(Offset := 420, Value := UDINT_TO_DWORD(#DN25TargetVersion));
+   "FC_WTS_PC_PutReal"(Offset := 424, Value := #HighPressureTarget);
+   "FC_WTS_PC_PutReal"(Offset := 428, Value := #LowPressureTarget);
+   "FC_WTS_PC_PutReal"(Offset := 432, Value := 0.0);
+   "FC_WTS_PC_PutReal"(Offset := 436, Value := #HighLimit);
+   "FC_WTS_PC_PutDWord"(Offset := 480, Value := DWORD#16#44313030);
+   "FC_WTS_PC_PutDWord"(Offset := 484, Value := UDINT_TO_DWORD(#DN100TargetVersion));
+   "FC_WTS_PC_PutReal"(Offset := 488, Value := #DN100HighPressureTarget);
+   "FC_WTS_PC_PutReal"(Offset := 492, Value := #DN100LowPressureTarget);
+   "FC_WTS_PC_PutReal"(Offset := 496, Value := 0.0);
+   "FC_WTS_PC_PutReal"(Offset := 500, Value := #DN100HighLimit);
+   "DB_WTS_PC_Overview".Buffer[404] := #ResultCode;
+   "DB_WTS_PC_Overview".Buffer[405] := BOOL_TO_BYTE(#Pending);
+   // D2: 406..415 只读发布普通自动作业；415 为产线，0 表示无普通作业。
+   "DB_WTS_PC_Overview".Buffer[406] := BYTE#16#A5;
+   "DB_WTS_PC_Overview".Buffer[407] := BYTE#16#D2;
+   IF ("DB_WTS_DN25_AutoTest".RunID <> UDINT#0) AND NOT "DB_WTS_DN25_AutoTest".LifetimeRun THEN
+      #PublishRunID := "DB_WTS_DN25_AutoTest".RunID;
+      #PublishRunState := "DB_WTS_DN25_AutoTest".State;
+      #PublishRunSubStep := "DB_WTS_DN25_AutoTest".SubStep;
+      #PublishRunResult := "DB_WTS_DN25_AutoTest".Result;
+      #PublishRunLine := BYTE#25;
+   ELSIF ("DB_WTS_DN50_AutoTest".RunID <> UDINT#0) AND NOT "DB_WTS_DN50_AutoTest".LifetimeRun THEN
+      #PublishRunID := "DB_WTS_DN50_AutoTest".RunID;
+      #PublishRunState := "DB_WTS_DN50_AutoTest".State;
+      #PublishRunSubStep := "DB_WTS_DN50_AutoTest".SubStep;
+      #PublishRunResult := "DB_WTS_DN50_AutoTest".Result;
+      #PublishRunLine := BYTE#50;
+   ELSIF ("DB_WTS_DN100_AutoTest".RunID <> UDINT#0) AND NOT "DB_WTS_DN100_AutoTest".LifetimeRun THEN
+      #PublishRunID := "DB_WTS_DN100_AutoTest".RunID;
+      #PublishRunState := "DB_WTS_DN100_AutoTest".State;
+      #PublishRunSubStep := "DB_WTS_DN100_AutoTest".SubStep;
+      #PublishRunResult := "DB_WTS_DN100_AutoTest".Result;
+      #PublishRunLine := BYTE#100;
+   ELSE
+      #PublishRunID := UDINT#0;
+      #PublishRunState := 0;
+      #PublishRunSubStep := 0;
+      #PublishRunResult := 0;
+      #PublishRunLine := BYTE#0;
+   END_IF;
+   "FC_WTS_PC_PutDWord"(Offset := 408, Value := UDINT_TO_DWORD(#PublishRunID));
+   "DB_WTS_PC_Overview".Buffer[412] := INT_TO_BYTE(#PublishRunState);
+   "DB_WTS_PC_Overview".Buffer[413] := INT_TO_BYTE(#PublishRunSubStep);
+   "DB_WTS_PC_Overview".Buffer[414] := INT_TO_BYTE(#PublishRunResult);
+   "DB_WTS_PC_Overview".Buffer[415] := #PublishRunLine;
+    IF #Revision = UDINT#4294967295 THEN
+      #Revision := UDINT#0;
+   ELSE
+      #Revision := #Revision + UDINT#1;
+   END_IF;
+   "FC_WTS_PC_PutDWord"(Offset := 508, Value := UDINT_TO_DWORD(#Revision));
+   "FC_WTS_PC_PutDWord"(Offset := 4, Value := UDINT_TO_DWORD(#Revision));
+   "FC_WTS_PC_PutDWord"(Offset := 512, Value := DWORD#16#4D535201);
+END_FUNCTION_BLOCK

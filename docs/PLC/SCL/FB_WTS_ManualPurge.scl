@@ -1,0 +1,69 @@
+FUNCTION_BLOCK "FB_WTS_ManualPurge"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Step : Int;
+      PathReady : Bool;
+      CoilOn : Bool;
+      AirOn : Bool;
+   END_VAR
+   VAR_OUTPUT
+      NextStep : Int;
+      CoilRequest : USInt;
+      AirRequest : USInt;
+      Done : Bool;
+      Fault : Bool;
+   END_VAR
+   VAR
+      PhaseTimer : TON;
+      PreviousStep : Int;
+   END_VAR
+   VAR_TEMP
+      Timing : Bool;
+      Duration : Time;
+   END_VAR
+BEGIN
+   #NextStep := #Step;
+   #CoilRequest := USINT#0;
+   #AirRequest := USINT#0;
+   #Done := FALSE;
+   #Fault := FALSE;
+   #Timing := FALSE;
+   #Duration := T#0ms;
+   IF (#Step >= 31) AND (#Step <= 38) THEN
+      #Fault := NOT #PathReady OR ((#Step >= 32) AND (#Step <= 36) AND NOT #AirOn);
+      IF NOT #Fault THEN
+         CASE #Step OF
+            31:
+               #AirRequest := USINT#1;
+               #CoilRequest := USINT#2;
+               #Timing := #AirOn AND NOT #CoilOn;
+               #Duration := T#3s;
+            32, 34, 36:
+               #AirRequest := USINT#1;
+               #CoilRequest := USINT#1;
+               #Timing := #CoilOn;
+               #Duration := SEL(G := #Step = 36, IN0 := T#5s, IN1 := T#3s);
+            33, 35:
+               #AirRequest := USINT#1;
+               #CoilRequest := USINT#2;
+               #Timing := NOT #CoilOn;
+               #Duration := T#3s;
+            37:
+               #AirRequest := USINT#2;
+               #CoilRequest := USINT#1;
+               #Fault := NOT #CoilOn;
+               #Timing := NOT #Fault AND NOT #AirOn;
+               #Duration := T#5s;
+            38:
+               #AirRequest := USINT#2;
+               #CoilRequest := USINT#2;
+               #Fault := #AirOn;
+               #Done := NOT #Fault AND NOT #CoilOn;
+         END_CASE;
+      END_IF;
+   END_IF;
+   #PhaseTimer(IN := #Timing AND (#Step = #PreviousStep), PT := #Duration);
+   #PreviousStep := #Step;
+   IF #PhaseTimer.Q THEN #NextStep := #Step + 1; END_IF;
+END_FUNCTION_BLOCK

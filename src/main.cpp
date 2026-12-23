@@ -149,6 +149,6 @@ int main(int argc, char *argv[])
     PipelineOverview overview;
     overview.setWindowTitle(QStringLiteral("水介质测试系统 - 实际管路总览"));
     overview.resize(1600, 1000);
-    overview.show();
+    overview.showMaximized();
     return app.exec();
 }

@@ -1,0 +1,14 @@
+FUNCTION "FC_WTS_ProofFail" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      SignedDrop : Real;
+      Limit : Real;
+   END_VAR
+   VAR_OUTPUT
+      DropMagnitude : Real;
+   END_VAR
+BEGIN
+   #DropMagnitude := ABS(#SignedDrop);
+   #FC_WTS_ProofFail := #DropMagnitude > #Limit;
+END_FUNCTION

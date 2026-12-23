@@ -1,0 +1,73 @@
+﻿DATA_BLOCK "PID_Compact_Pressure"
+{InstructionName := 'PID_Compact';
+ LibVersion := '2.3';
+ S7_Optimized_Access := 'TRUE' }
+AUTHOR : SIMATIC
+FAMILY : COMPPID
+NAME : PID_Cmpt
+VERSION : 2.3
+NON_RETAIN
+PID_Compact
+
+BEGIN
+   ESData_1 := 16#01;
+   ESData_2 := 16#01;
+   Config.InputPerOn := FALSE;
+   "Retain".CtrlParams.Gain := 1.0;
+   "Retain".CtrlParams.Ti := 20.0;
+   "Retain".CtrlParams.Cycle := 2.0;
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_PIDCompact_Offline"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT 
+      Setpoint : Real;
+      PressureInput : Real;
+      PressureInputValid : Bool;
+      AutoEnable : Bool;
+      PumpMode : Int;
+      PumpOutput_pct : Real;
+      PumpState : Int;
+      PumpError : Bool;
+      PumpErrorBits : DWord;
+      SelectedSensor : USInt;
+      SelectedSampleCount : UDInt;
+   END_STRUCT;
+
+
+BEGIN
+   PumpMode := 3;
+
+END_DATA_BLOCK
+
+ORGANIZATION_BLOCK "OB30_PIDCompact_Pump"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+BEGIN
+	    // In TIA Portal, assign this organization block to OB30 with type
+	    // "Cyclic interrupt" and configure its interval to match PID_Compact.
+	    // The pressure adapter remains in OB1 and identifies fresh P2/P3 samples
+	    // through the independent RS485 success counters, not Valid edges.
+	    // Keep AutoEnable FALSE during compile and isolated-output testing.
+	    // The PID output is diagnostic only; do not connect it to a VFD output.
+	    "PID_Compact_Pressure"(
+	                           Setpoint := "DB_WTS_PIDCompact_Offline".Setpoint,
+	                           Input := "DB_WTS_PIDCompact_Offline".PressureInput,
+	                           Input_PER := 0,
+	                           Disturbance := 0.0,
+	                           ManualEnable := FALSE,
+	                           ManualValue := 0.0,
+	                           ErrorAck := FALSE,
+	                           Reset := NOT "DB_WTS_PIDCompact_Offline".AutoEnable OR
+	                           NOT "DB_WTS_PIDCompact_Offline".PressureInputValid,
+	                           ModeActivate := "DB_WTS_PIDCompact_Offline".AutoEnable,
+	                           Mode := "DB_WTS_PIDCompact_Offline".PumpMode,
+	                           Output => "DB_WTS_PIDCompact_Offline".PumpOutput_pct,
+	                           State => "DB_WTS_PIDCompact_Offline".PumpState,
+	                           Error => "DB_WTS_PIDCompact_Offline".PumpError,
+	                           ErrorBits => "DB_WTS_PIDCompact_Offline".PumpErrorBits);
+END_ORGANIZATION_BLOCK
+

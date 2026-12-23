@@ -1,5 +1,7 @@
 # 📋 水质测试系统 - 完整项目任务规划
 
+> 历史规划，基于旧 Terminal/Station 多终端架构及旧项目时间表。当前产品需求见 [CURRENT_PRODUCT_REQUIREMENTS.md](CURRENT_PRODUCT_REQUIREMENTS.md)；本规划中的旧任务、日期和工时不作为现行承诺。
+
 ## 🎯 项目总体目标
 
 ```
@@ -320,7 +322,7 @@
 ## 📅 时间表 (总计8-10周)
 
 | 周次 | 阶段 | 重点任务 | 交付成果 |
-|------|------|--------|---------|
+| ------ | ------ | -------- | --------- |
 | W1-W2 | Phase 1 | Terminal GUI框架 + 6个标签页 | 可编译的Terminal程序 |
 | W2-W3 | Phase 2 | GUI集成 + Station增强 | Terminal+Station可运行 |
 | W3-W4 | Phase 3 | 数据库 + 日志系统 | 完整功能集 |

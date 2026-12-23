@@ -1,0 +1,521 @@
+"FC_WTS_EmergencyStop"(ChainHealthy := "I0_2");
+
+// ============================================================================
+// RS485 轮询及 DAM99 写入调度
+// 必须先调用轮询 FB，再调用 MB_MASTER；同一串口只能由一个调度器访问。
+// AO 写请求由变频器控制 FB 产生，本块负责串行提交并回写 Accepted/Done/Error。
+// ============================================================================
+"FB_WTS_RS485_GroupPolling_DB"(
+                               MasterBusy := "MB_MASTER_DB".BUSY,
+                               MasterDone := "MB_MASTER_DB".DONE,
+                               MasterError := "MB_MASTER_DB".ERROR,
+                               MasterStatus := "MB_MASTER_DB".STATUS,
+                               AOWriteRequest := "DB_WTS_VFD_ManualAO".Data.AOWriteRequest,
+                               AOWritePermit := "DB_WTS_VFD_ManualAO".Data.AOWritePermit AND "DB_WTS_EmergencyStop".PumpPermit,
+                               AOWriteAddress := "DB_WTS_VFD_ManualAO".Data.AOWriteAddress,
+                               AOWriteStart := "DB_WTS_VFD_ManualAO".Data.AOWriteStart,
+                               AOWriteLength := "DB_WTS_VFD_ManualAO".Data.AOWriteLength,
+                               AOWriteData := "DB_WTS_VFD_ManualAO".Data.AOWriteData,
+                               Req => #MB_Req,
+                               MbAddr => #MB_Addr,
+                               Mode => #MB_Mode,
+                               DataAddr => #MB_DataAddr,
+                               DataLen => #MB_DataLen,
+                               CurrentJob => #RS485_CurrentJob,
+                               DoneCount => #RS485_DoneCount,
+                               ErrorCount => #RS485_ErrorCount,
+                               AOWriteAccepted => "DB_WTS_VFD_ManualAO".Data.AOWriteAccepted,
+                               AOWriteBlocked => "DB_WTS_VFD_ManualAO".Data.AOWriteBlocked,
+                               AOWriteBusy => "DB_WTS_VFD_ManualAO".Data.AOWriteBusy,
+                               AOWriteDone => "DB_WTS_VFD_ManualAO".Data.AOWriteDone,
+                               AOWriteError => "DB_WTS_VFD_ManualAO".Data.AOWriteError,
+                               AOWriteStatus => "DB_WTS_VFD_ManualAO".Data.AOWriteLastStatus);
+
+"MB_MASTER_DB"(
+               REQ := #MB_Req,
+               MB_ADDR := #MB_Addr,
+               MODE := #MB_Mode,
+               DATA_ADDR := #MB_DataAddr,
+               DATA_LEN := #MB_DataLen,
+               DATA_PTR := "DB_WTS_RS485_Scratch".RxWords);
+
+// ============================================================================
+// 本地调压阀 AI 采集、AO 百分比换算及输出更新
+// 先采集 AI，再按各路给定和标定的有效性更新 AO。无效通道不写输出映像。
+// ============================================================================
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[0] := "AI_Raw_0";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[1] := "AI_Raw_1";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[2] := "AI_Raw_2";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[3] := "AI_Raw_3";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[4] := "AI_Raw_4";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[5] := "AI_Raw_5";
+"DB_WTS_RegValveAnalogIO".Data.AI_RawIn[6] := "AI_Raw_6";
+
+"FB_WTS_RegValveAnalogIO_DB"(
+                             IOData := "DB_WTS_RegValveAnalogIO".Data);
+
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[0] THEN
+    "AO_Raw_0" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[0];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[1] THEN
+    "AO_Raw_1" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[1];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[2] THEN
+    "AO_Raw_2" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[2];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[3] THEN
+    "AO_Raw_3" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[3];
+END_IF;
+
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[4] THEN
+    "AO_0" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[4];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[5] THEN
+    "AO_1" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[5];
+END_IF;
+IF "DB_WTS_RegValveAnalogIO".Data.AO_Valid[6] THEN
+    "AO_2" := "DB_WTS_RegValveAnalogIO".Data.AO_RawOut[6];
+END_IF;
+
+// ============================================================================
+// SR40 球阀反馈输入
+// 这里仅复制 SR40 过程映像，不直接修改阀门物理输出。
+// ============================================================================
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[0] := "SMART_DI_0";   // 球阀 S1~S4
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[1] := "SMART_DI_1";   // 球阀 S5~S8
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[2] := "SMART_DI_2";   // 球阀 S9~S12
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[3] := "SMART_DI_5";   // 球阀 S13~S15
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[4] := "SMART_DI_6";
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[5] := "SMART_DI_5";
+"DB_WTS_SR40_ValveFeedback".DigitalStatus[6] := "SMART_DI_6";
+
+"FB_WTS_SR40_ValveFeedback_DB"(
+                               DeviceHealthy := TRUE,
+                               DigitalStatus := "DB_WTS_SR40_ValveFeedback".DigitalStatus,
+                               SR40Ready => "DB_WTS_SR40_ValveFeedback".Data.SR40Ready,
+                               ValveOpenLimit => "DB_WTS_SR40_ValveFeedback".Data.ValveOpenLimit,
+                               ValveCloseLimit => "DB_WTS_SR40_ValveFeedback".Data.ValveCloseLimit,
+                               ValveState => "DB_WTS_SR40_ValveFeedback".Data.ValveState,
+                               ValveDataValid => "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid);
+
+"FB_WTS_EngineeringData_DB"();
+
+// 在这里调用 HMI 实例 DB
+"FB_WTS_HMI_DN25_DB"();
+
+// DN50 HMI 命令块；命令映射为 S9~S11、两路调压阀、DN50 夹装台和 A2。
+"FB_WTS_HMI_DN50_DB"();
+
+// DN100 HMI：先生成 S12～S15、T6/T7、A3 和夹装台请求。
+// 自动测试随后取得 DN100 独占命令权并覆盖同一请求区。
+"FB_WTS_HMI_DN100_DB"();
+
+// DN25 自动测试：HMI/PC 请求先计算，再由自动运行取得 DN25 唯一命令权，随后执行球阀控制 FB。
+"FC_WTS_DN25_AutoOB1"();
+
+// DN100 自动测试：在 SR40 阀控 FB前调用，使阀5、S12～S15 和 A3 命令本扫生效。
+"FC_WTS_DN100_AutoOB1"();
+"FC_WTS_DN50_AutoOB1"();
+
+// OB1 TEMP: BuildPumpIndex : INT; BuildStop, BuildPumpRunning, BuildFrequencyValid : BOOL; BuildFrequency_mA : REAL.
+#BuildPumpIndex := "DB_WTS_LargePumpPCRequest".PumpIndex;
+#BuildStop := "DB_WTS_LargePumpPCRequest".Stop;
+IF #BuildPumpIndex = 0 THEN
+    #BuildPumpRunning := "I0_0";
+    #BuildFrequencyValid := "DB_WTS_VFD_ManualAO".Data.SmallAppliedValid;
+    #BuildFrequency_mA := "DB_WTS_VFD_ManualAO".Data.SmallApplied_mA;
+ELSE
+    #BuildPumpRunning := "I0_1";
+    #BuildFrequencyValid := "DB_WTS_VFD_ManualAO".Data.LargeAppliedValid;
+    #BuildFrequency_mA := "DB_WTS_VFD_ManualAO".Data.LargeApplied_mA;
+END_IF;
+"FB_WTS_LargePumpPressureSequence_DB"(
+    Start := "DB_WTS_LargePumpPCRequest".Start,
+    SmallPump := #BuildPumpIndex = 0,
+        Stop := #BuildStop OR NOT "DB_WTS_EmergencyStop".PumpPermit OR
+            ("FB_WTS_LargePumpPressureSequence_DB".Ready AND NOT #BuildPumpRunning),
+    Reset := #BuildStop,
+    PressureValid := "DB_WTS_Engineering".Pressure[3].Valid,
+    TargetPressure := "DB_WTS_LargePumpPCRequest".TargetPressure,
+    PrepareTimeout := T#1m,
+    PumpStartTimeout := T#1m,
+    Feedback := "DB_WTS_SR40_ValveFeedback".Data,
+    ValveControl := "DB_WTS_SR40_ValveControl".Data,
+    T1PositionValid := "DB_WTS_Engineering".RegValve.PositionValid,
+    T1Position_pct := "DB_WTS_Engineering".RegValve.Position_pct,
+    FrequencyAppliedValid := #BuildFrequencyValid,
+    FrequencyApplied_mA := #BuildFrequency_mA,
+    FrequencyWriteFault := "DB_WTS_VFD_ManualAO".Data.WriteFault OR "DB_WTS_VFD_ManualAO".Data.WriteBlocked,
+    PumpRunning := #BuildPumpRunning,
+    PIDParametersConfirmed := "DB_WTS_T1_PressurePID".Data.ParametersConfirmed,
+    PIDActive := "DB_WTS_T1_PressurePID".Data.Active,
+    PIDOutputValid := "DB_WTS_T1_PressurePID".Data.OutputValid,
+    PIDLocked := "DB_WTS_T1_PressurePID".Data.Locked);
+IF "FB_WTS_LargePumpPressureSequence_DB".Busy AND ("FB_WTS_LargePumpPressureSequence_DB".Step = USINT#10) THEN
+    "FB_WTS_LargePumpPressureSequence_DB".ValveOwned := TRUE;
+    FOR #Index := 1 TO 15 DO
+        IF "FB_WTS_LargePumpPressureSequence_DB".ValveRequest[#Index] <> USINT#0 THEN
+            IF ("DB_WTS_SR40_ValveControl".Data.Command[#Index] <> USINT#0) AND
+               ("DB_WTS_SR40_ValveControl".Data.Command[#Index] <> "FB_WTS_LargePumpPressureSequence_DB".ValveRequest[#Index]) THEN
+                "DB_WTS_SR40_ValveControl".Data.Command[#Index] := USINT#0;
+            ELSE
+                "DB_WTS_SR40_ValveControl".Data.Command[#Index] := "FB_WTS_LargePumpPressureSequence_DB".ValveRequest[#Index];
+            END_IF;
+        END_IF;
+    END_FOR;
+ELSIF "FB_WTS_LargePumpPressureSequence_DB".ValveOwned THEN
+    FOR #Index := 1 TO 15 DO
+        IF (#Index = 2) OR (#Index = 4) OR (#Index = 5) OR (#Index = 6) OR (#Index = 9) OR (#Index = 12) THEN
+            "DB_WTS_SR40_ValveControl".Data.Command[#Index] := USINT#0;
+        END_IF;
+    END_FOR;
+    "FB_WTS_LargePumpPressureSequence_DB".ValveOwned := FALSE;
+END_IF;
+"DB_WTS_LargePumpPCRequest".Start := FALSE;
+"DB_WTS_LargePumpPCRequest".Stop := FALSE;
+
+// OB1 TEMP: DN100ManualWasBusy, DN100ManualHadOutputs : BOOL.
+// OB1 TEMP: PreviousPrepareInlet, PrepareInlet : INT; PrepareValveTarget : USINT.
+// OB1 TEMP: DN25InletFree, DN50InletFree, DN100InletFree : BOOL.
+#PreviousPrepareInlet := 0;
+IF ("DB_WTS_DN100_ManualHMI".Step = 10) OR ("DB_WTS_DN100_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN100_ManualHMI".Step)) THEN
+    #PreviousPrepareInlet := 12;
+ELSIF ("DB_WTS_DN25_ManualHMI".Step = 10) OR ("DB_WTS_DN25_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN25_ManualHMI".Step)) THEN
+    #PreviousPrepareInlet := 6;
+ELSIF ("DB_WTS_DN50_ManualHMI".Step = 10) OR ("DB_WTS_DN50_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN50_ManualHMI".Step)) THEN
+    #PreviousPrepareInlet := 9;
+END_IF;
+#DN25InletFree := NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs AND ("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN25_AutoTest".SubStep <> 20);
+#DN50InletFree := NOT "DB_WTS_DN50_ManualHMI".OwnsOutputs AND ("DB_WTS_DN50_AutoTest".State = 0) AND ("DB_WTS_DN50_AutoTest".SubStep <> 20);
+#DN100InletFree := NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs AND ("DB_WTS_DN100_AutoTest".State = 0) AND ("DB_WTS_DN100_AutoTest".SubStep <> 20);
+#DN100ManualWasBusy := "DB_WTS_DN100_ManualHMI".Busy;
+#DN100ManualHadOutputs := "DB_WTS_DN100_ManualHMI".OwnsOutputs;
+"FB_WTS_DN100_ManualSequence_DB"(
+    Line := USINT#100,
+    ExclusivePermit := "DB_WTS_EmergencyStop".PumpPermit AND ("DB_WTS_DN100_AutoTest".State = 0) AND
+        ("DB_WTS_DN100_AutoTest".SubStep <> 20) AND NOT "DB_WTS_DN100_Lifetime".Active AND
+        NOT "FB_WTS_LargePumpPressureSequence_DB".Busy AND
+        ((#PreviousPrepareInlet = 0) OR (#PreviousPrepareInlet = 12)) AND
+        ((("DB_WTS_DN100_ManualHMI".Busy OR NOT "DB_WTS_DN100_ManualHMI".PrepareRequest) AND (#PreviousPrepareInlet <> 12)) OR
+         (#DN25InletFree AND #DN50InletFree)),
+    EmergencyStop := "DB_WTS_EmergencyStop".StopLatched,
+    Feedback := "DB_WTS_SR40_ValveFeedback".Data,
+    ValveControl := "DB_WTS_SR40_ValveControl".Data,
+    CoilOn := "DB_WTS_HMI_DN100".OutputCommand,
+    AirOn := "DB_WTS_SR40_ValveControl".Data.AirCommand[3],
+    ProofSample := "DB_WTS_DN100_AutoOB1".Sensor[8],
+    LeakSample := "DB_WTS_DN100_AutoOB1".Sensor[7],
+    NowMs := "DB_WTS_DN100_AutoOB1".NowMs,
+    HighLeakMs := "DB_WTS_DN100_AutoOB1".Candidate.Measure.HighLeakMs,
+    LeakSampleGapMs := "DB_WTS_DN100_AutoOB1".Candidate.Measure.SampleGapMs,
+    HighDropMax := "FB_WTS_PC_Overview_DB".DN100HighLimit,
+    LeakExclusivePermit := #DN25InletFree AND #DN50InletFree,
+    LeakPressureStable := "FC_WTS_ManualLeakPressureStable"(Target := "FB_WTS_DN100_ManualSequence_DB".LeakTarget),
+    Candidate := "DB_WTS_DN100_AutoOB1".Candidate);
+
+"DB_WTS_DN100_ManualHMI".OwnsOutputs := "DB_WTS_DN100_ManualHMI".Busy OR
+    #DN100ManualWasBusy OR "DB_WTS_EmergencyStop".StopLatched OR
+    (#DN100ManualHadOutputs AND "DB_WTS_DN100_ManualHMI".Fault AND
+     (("DB_WTS_SR40_ValveControl".Data.Command[12] <> USINT#2) OR
+      ("DB_WTS_SR40_ValveControl".Data.Command[15] <> USINT#1)));
+IF "DB_WTS_DN100_ManualHMI".OwnsOutputs THEN
+    "FC_WTS_ApplyManualOutputs"(Inlet := 12, Outlet := 15, AirIndex := 3,
+        ClearValves := NOT #DN100ManualHadOutputs OR ("DB_WTS_DN100_ManualHMI".Done AND NOT "DB_WTS_DN100_ManualHMI".Busy),
+        ValveRequest := "FB_WTS_DN100_ManualSequence_DB".ValveRequest,
+        CoilRequest := "FB_WTS_DN100_ManualSequence_DB".CoilRequest,
+        AirRequest := "FB_WTS_DN100_ManualSequence_DB".AirRequest,
+        CoilCommand := "DB_WTS_HMI_DN100".OutputCommand);
+END_IF;
+
+// OB1 TEMP: DN25ManualHadOutputs : BOOL.
+#DN25ManualHadOutputs := "DB_WTS_DN25_ManualHMI".OwnsOutputs;
+"DB_WTS_DN25_ManualSequence"(
+    Line := USINT#25,
+    ExclusivePermit := ((("DB_WTS_DN25_AutoTest".State = 0) AND
+        ("DB_WTS_DN25_AutoTest".SubStep <> 20)) OR ("DB_WTS_DN25_AutoTest".SubStep = 90)) AND
+        NOT "DB_WTS_DN25_Lifetime".Active AND
+        NOT "FB_WTS_LargePumpPressureSequence_DB".Busy AND
+        ((#PreviousPrepareInlet = 0) OR (#PreviousPrepareInlet = 6)) AND
+        ("DB_WTS_DN100_ManualHMI".Step <> 10) AND
+        ((("DB_WTS_DN25_ManualHMI".Busy OR NOT "DB_WTS_DN25_ManualHMI".PrepareRequest) AND (#PreviousPrepareInlet <> 6)) OR
+         (#DN100InletFree AND #DN50InletFree AND NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs)),
+    EmergencyStop := "DB_WTS_EmergencyStop".StopLatched,
+    Feedback := "DB_WTS_SR40_ValveFeedback".Data,
+    ValveControl := "DB_WTS_SR40_ValveControl".Data,
+    CoilOn := "DB_WTS_HMI_DN25".OutputCommand,
+    AirOn := "DB_WTS_SR40_ValveControl".Data.AirCommand[1],
+    ProofSample := "DB_WTS_DN25_AutoOB1".Sensor[8],
+    LeakSample := "DB_WTS_DN25_AutoOB1".Sensor[7],
+    HighLeakMs := "DB_WTS_DN25_AutoOB1".Candidate.Measure.HighLeakMs,
+    LeakSampleGapMs := "DB_WTS_DN25_AutoOB1".Candidate.Measure.SampleGapMs,
+    NowMs := "DB_WTS_DN25_AutoOB1".NowMs,
+    HighDropMax := "FB_WTS_PC_Overview_DB".HighLimit,
+    LeakExclusivePermit := ("DB_WTS_DN25_AutoTest".State = 0) AND #DN100InletFree AND #DN50InletFree AND NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs,
+    LeakPressureStable := "FC_WTS_ManualLeakPressureStable"(Target := "DB_WTS_DN25_ManualSequence".LeakTarget),
+    Candidate := "DB_WTS_DN25_AutoOB1".Candidate);
+IF "DB_WTS_DN25_ManualHMI".OwnsOutputs THEN
+    "FC_WTS_ApplyManualOutputs"(Inlet := 6, Outlet := 8, AirIndex := 1,
+        ClearValves := NOT #DN25ManualHadOutputs OR
+            ("DB_WTS_DN25_ManualHMI".Done AND NOT "DB_WTS_DN25_ManualHMI".Busy AND NOT "DB_WTS_EmergencyStop".StopLatched),
+        ValveRequest := "DB_WTS_DN25_ManualSequence".ValveRequest,
+        CoilRequest := "DB_WTS_DN25_ManualSequence".CoilRequest,
+        AirRequest := "DB_WTS_DN25_ManualSequence".AirRequest,
+        CoilCommand := "DB_WTS_HMI_DN25".OutputCommand);
+END_IF;
+
+// OB1 TEMP: DN50ManualHadOutputs : BOOL.
+#DN50ManualHadOutputs := "DB_WTS_DN50_ManualHMI".OwnsOutputs;
+"DB_WTS_DN50_ManualSequence"(
+    Line := USINT#50,
+    ExclusivePermit := ((("DB_WTS_DN50_AutoTest".State = 0) AND
+        ("DB_WTS_DN50_AutoTest".SubStep <> 20)) OR ("DB_WTS_DN50_AutoTest".SubStep = 90)) AND
+        NOT "DB_WTS_DN50_Lifetime".Active AND
+        NOT "FB_WTS_LargePumpPressureSequence_DB".Busy AND
+        ((#PreviousPrepareInlet = 0) OR (#PreviousPrepareInlet = 9)) AND
+        ("DB_WTS_DN100_ManualHMI".Step <> 10) AND ("DB_WTS_DN25_ManualHMI".Step <> 10) AND
+        ((("DB_WTS_DN50_ManualHMI".Busy OR NOT "DB_WTS_DN50_ManualHMI".PrepareRequest) AND (#PreviousPrepareInlet <> 9)) OR
+         (#DN100InletFree AND #DN25InletFree AND NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs AND NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs)),
+    EmergencyStop := "DB_WTS_EmergencyStop".StopLatched,
+    Feedback := "DB_WTS_SR40_ValveFeedback".Data,
+    ValveControl := "DB_WTS_SR40_ValveControl".Data,
+    CoilOn := "DB_WTS_HMI_DN50".OutputCommand,
+    AirOn := "DB_WTS_SR40_ValveControl".Data.AirCommand[2],
+    ProofSample := "DB_WTS_DN50_AutoOB1".Sensor[8],
+    LeakSample := "DB_WTS_DN50_AutoOB1".Sensor[7],
+    HighLeakMs := "DB_WTS_DN50_AutoOB1".Candidate.Measure.HighLeakMs,
+    LeakSampleGapMs := "DB_WTS_DN50_AutoOB1".Candidate.Measure.SampleGapMs,
+    NowMs := "DB_WTS_DN50_AutoOB1".NowMs,
+    HighDropMax := "FB_WTS_PC_Overview_DB".DN50HighLimit,
+    LeakExclusivePermit := ("DB_WTS_DN50_AutoTest".State = 0) AND #DN100InletFree AND #DN25InletFree AND NOT "DB_WTS_DN100_ManualHMI".OwnsOutputs AND NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs,
+    LeakPressureStable := "FC_WTS_ManualLeakPressureStable"(Target := "DB_WTS_DN50_ManualSequence".LeakTarget),
+    Candidate := "DB_WTS_DN50_AutoOB1".Candidate);
+IF "DB_WTS_DN50_ManualHMI".OwnsOutputs THEN
+    "FC_WTS_ApplyManualOutputs"(Inlet := 9, Outlet := 11, AirIndex := 2,
+        ClearValves := NOT #DN50ManualHadOutputs OR
+            ("DB_WTS_DN50_ManualHMI".Done AND NOT "DB_WTS_DN50_ManualHMI".Busy AND NOT "DB_WTS_EmergencyStop".StopLatched),
+        ValveRequest := "DB_WTS_DN50_ManualSequence".ValveRequest,
+        CoilRequest := "DB_WTS_DN50_ManualSequence".CoilRequest,
+        AirRequest := "DB_WTS_DN50_ManualSequence".AirRequest,
+        CoilCommand := "DB_WTS_HMI_DN50".OutputCommand);
+END_IF;
+
+#PrepareInlet := 0;
+IF ("DB_WTS_DN100_ManualHMI".Step = 10) OR ("DB_WTS_DN100_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN100_ManualHMI".Step)) THEN
+    #PrepareInlet := 12;
+ELSIF ("DB_WTS_DN25_ManualHMI".Step = 10) OR ("DB_WTS_DN25_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN25_ManualHMI".Step)) THEN
+    #PrepareInlet := 6;
+ELSIF ("DB_WTS_DN50_ManualHMI".Step = 10) OR ("DB_WTS_DN50_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN50_ManualHMI".Step)) THEN
+    #PrepareInlet := 9;
+END_IF;
+FOR #Index := 6 TO 12 BY 3 DO
+    IF (#PrepareInlet <> 0) AND (#Index <> #PrepareInlet) THEN
+        CASE #PrepareInlet OF
+            6: #PrepareValveTarget := "DB_WTS_DN25_ManualSequence".ValveRequest[#Index];
+            9: #PrepareValveTarget := "DB_WTS_DN50_ManualSequence".ValveRequest[#Index];
+            ELSE #PrepareValveTarget := "FB_WTS_DN100_ManualSequence_DB".ValveRequest[#Index];
+        END_CASE;
+        IF ("DB_WTS_SR40_ValveControl".Data.Command[#Index] <> USINT#0) AND
+           ("DB_WTS_SR40_ValveControl".Data.Command[#Index] <> #PrepareValveTarget) THEN
+            "DB_WTS_SR40_ValveControl".Data.Command[#Index] := USINT#0;
+        ELSE
+            "DB_WTS_SR40_ValveControl".Data.Command[#Index] := #PrepareValveTarget;
+        END_IF;
+    ELSIF (#PrepareInlet = 0) AND (#PreviousPrepareInlet <> 0) AND (#Index <> #PreviousPrepareInlet) AND
+          ("DB_WTS_SR40_ValveControl".Data.Command[#Index] = USINT#2) AND
+          (((#Index = 6) AND #DN25InletFree) OR ((#Index = 9) AND #DN50InletFree) OR ((#Index = 12) AND #DN100InletFree)) AND
+          NOT "DB_WTS_EmergencyStop".StopLatched THEN
+        "DB_WTS_SR40_ValveControl".Data.Command[#Index] := USINT#0;
+    END_IF;
+END_FOR;
+// 根据反馈、命令、动作超时和故障状态计算球阀数字输出。
+"FB_WTS_SR40_ValveControl_DB"(
+                              Feedback := "DB_WTS_SR40_ValveFeedback".Data,
+                              IOData := "DB_WTS_SR40_ValveControl".Data);
+
+"SMART_DO_0" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[0]; // S1~S4 开/关线圈，bit0~bit7
+"SMART_DO_1" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[1]; // S5~S8 开/关线圈，bit0~bit7
+"SMART_DO_2" := "DB_WTS_SR40_ValveControl".Data.DigitalCommand[2]; // S9~S12 开/关线圈，bit0~bit7
+
+// SMART_DO_3 对应 SR40 Q13：
+// bit0~bit3 = 不可用/损坏位；bit4 = S13 开，bit5 = S13 关；
+// bit6 = S14 开，bit7 = S14 关。
+// SMART_DO_4 对应 SR40 Q16：
+// bit0 = S15 开，bit1 = S15 关；bit2 = A1 气路阀；bit3 = A2 气路阀；bit4 = A3 气路阀。
+// A1/Q16.2 为 DN25，A2/Q16.3 为 DN50，A3/Q16.4 为 DN100；通电由 AirCommand[1..3] 控制。
+"SMART_DO_3" := ("SMART_DO_3" AND BYTE#16#0F) OR
+("DB_WTS_SR40_ValveControl".Data.DigitalCommand[3] AND BYTE#16#F0);
+
+"SMART_DO_4" := ("SMART_DO_4" AND BYTE#16#E0) OR
+("DB_WTS_SR40_ValveControl".Data.DigitalCommand[4] AND BYTE#16#1F);
+
+// HMI 工程量直读各管路工程量 DB；这里仅更新面板状态。
+// OutputCommand/AirCommand 是 PLC 输出命令状态，不代表执行器物理到位反馈。
+"DB_WTS_HMI_DN25".SR40Ready := "DB_WTS_SR40_ValveFeedback".Data.SR40Ready;
+"DB_WTS_HMI_DN25".AirCommand := "DB_WTS_SR40_ValveControl".Data.AirCommand[1];
+// 面板数组从 1 起算；DN25 本地阀 1..3 对应 SR40 全局阀 6..8。
+FOR #Index := 1 TO 3 DO
+    "DB_WTS_HMI_DN25".ValveBusy[#Index] := "DB_WTS_SR40_ValveControl".Data.Busy[#Index + 5];
+    "DB_WTS_HMI_DN25".ValveFaultCode[#Index] := "DB_WTS_SR40_ValveControl".Data.FaultCode[#Index + 5];
+END_FOR;
+"DB_WTS_HMI_DN50".SR40Ready := "DB_WTS_SR40_ValveFeedback".Data.SR40Ready;
+"DB_WTS_HMI_DN50".AirCommand := "DB_WTS_SR40_ValveControl".Data.AirCommand[2];
+// DN50 本地阀 1..3 对应 SR40 全局阀 9..11。
+FOR #Index := 1 TO 3 DO
+    "DB_WTS_HMI_DN50".ValveBusy[#Index] := "DB_WTS_SR40_ValveControl".Data.Busy[#Index + 8];
+    "DB_WTS_HMI_DN50".ValveFaultCode[#Index] := "DB_WTS_SR40_ValveControl".Data.FaultCode[#Index + 8];
+END_FOR;
+"DB_WTS_HMI_DN100".SR40Ready := "DB_WTS_SR40_ValveFeedback".Data.SR40Ready;
+"DB_WTS_HMI_DN100".AirCommand := "DB_WTS_SR40_ValveControl".Data.AirCommand[3];
+// DN100 本地阀 1..4 对应 SR40 全局阀 12..15。
+FOR #Index := 1 TO 4 DO
+    "DB_WTS_HMI_DN100".ValveBusy[#Index] := "DB_WTS_SR40_ValveControl".Data.Busy[#Index + 11];
+    "DB_WTS_HMI_DN100".ValveFaultCode[#Index] := "DB_WTS_SR40_ValveControl".Data.FaultCode[#Index + 11];
+END_FOR;
+
+// 运行反馈只用于状态显示；泵控制映射仍由 PumpMappingValid 单独管理。
+"DB_WTS_Engineering".PumpRunning[0] := "I0_0";
+"DB_WTS_Engineering".PumpRunning[1] := "I0_1";
+"DB_WTS_Engineering".PumpStatusValid := TRUE;
+
+// 自动测试占用期间禁止 PC 手动写阀；待机时开放 PC 手动操作。
+// OB1 TEMP 声明 ManualControlAllowed : BOOL。
+#ManualControlAllowed := NOT ((("DB_WTS_DN25_AutoTest".State > 0) AND ("DB_WTS_DN25_AutoTest".SubStep <> 90)) OR
+                              ("DB_WTS_DN25_AutoTest".SubStep = 20) OR
+                              (("DB_WTS_DN50_AutoTest".State > 0) AND ("DB_WTS_DN50_AutoTest".SubStep <> 90)) OR
+                              ("DB_WTS_DN50_AutoTest".SubStep = 20) OR
+                              ("DB_WTS_DN100_AutoTest".State > 0) OR
+                              ("DB_WTS_DN100_AutoTest".SubStep = 20));
+
+// PC 总览桥接；T1 保持状态与旧频率锁定字段分开上传。
+"FB_WTS_PC_Overview_DB"(
+                        ManualControlAllowed := #ManualControlAllowed,
+                        DN25StoppedValve := "FB_WTS_HMI_DN25_DB".StoppedValve,
+                        DN50StoppedValve := "FB_WTS_HMI_DN50_DB".StoppedValve,
+                        PumpMappingValid := TRUE,
+                        PumpInhibit := NOT "DB_WTS_EmergencyStop".PumpPermit,
+                        LargePumpPIDLocked := FALSE,
+                        T1PIDHolding := "DB_WTS_T1_PressurePID".Data.Active AND "DB_WTS_T1_PressurePID".Data.OutputValid AND "DB_WTS_T1_PressurePID".Data.Locked,
+                        LargePumpPIDActive := "DB_WTS_T1_PressurePID".Data.Active,
+                        LargePumpLockedFrequency_Hz := 0.0,
+                        PumpStartRequest => #PumpStartRequest,
+                        PumpFrequencyRequest_Hz => #PumpFrequencyRequest_Hz,
+                        PumpFrequencyApplyRequest => #PumpFrequencyApplyRequest,
+                        PumpAutoRequest => #PumpAutoRequest,
+                        PumpTargetPressure_kgf_cm2 => #PumpTargetPressure_kgf_cm2);
+
+IF "FB_WTS_LargePumpPressureSequence_DB".Busy AND NOT "DB_WTS_LargePumpPCRequest".Stop AND
+    "DB_WTS_EmergencyStop".PumpPermit THEN
+    #PumpStartRequest[#BuildPumpIndex] := "FB_WTS_LargePumpPressureSequence_DB".PumpRunRequest;
+    IF "FB_WTS_LargePumpPressureSequence_DB".FrequencyRequest AND
+       NOT "DB_WTS_VFD_ManualAO".Data.WritePending AND NOT "DB_WTS_VFD_ManualAO".Data.AOWriteBusy AND
+    NOT "FB_WTS_LargePumpPressureSequence_DB".FrequencyPulse AND
+    (NOT #BuildFrequencyValid OR
+     (ABS(#BuildFrequency_mA -
+         (4.0 + "FB_WTS_LargePumpPressureSequence_DB".FrequencyHz * 16.0 / 50.0)) > 0.001)) THEN
+        #PumpFrequencyRequest_Hz[#BuildPumpIndex] := "FB_WTS_LargePumpPressureSequence_DB".FrequencyHz;
+        #PumpFrequencyApplyRequest[#BuildPumpIndex] := TRUE;
+        "FB_WTS_LargePumpPressureSequence_DB".FrequencyPulse := TRUE;
+    ELSE
+        "FB_WTS_LargePumpPressureSequence_DB".FrequencyPulse := FALSE;
+    END_IF;
+    IF "FB_WTS_LargePumpPressureSequence_DB".T1PresetRequest THEN
+        "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[0] := 30.0;
+        "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[0] := TRUE;
+    END_IF;
+    IF ("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN50_AutoTest".State = 0) AND ("DB_WTS_DN100_AutoTest".State = 0) THEN
+        #PumpAutoRequest := "FB_WTS_LargePumpPressureSequence_DB".PIDEnable;
+        #PumpTargetPressure_kgf_cm2 := "FB_WTS_LargePumpPressureSequence_DB".PIDTarget;
+    END_IF;
+ELSIF "FB_WTS_LargePumpPressureSequence_DB".Ready AND NOT "DB_WTS_LargePumpPCRequest".Stop AND
+    "DB_WTS_EmergencyStop".PumpPermit AND #BuildPumpRunning THEN
+    #PumpStartRequest[#BuildPumpIndex] := TRUE;
+    "FB_WTS_LargePumpPressureSequence_DB".FrequencyPulse := FALSE;
+    IF ("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN50_AutoTest".State = 0) AND ("DB_WTS_DN100_AutoTest".State = 0) THEN
+        #PumpAutoRequest := TRUE;
+        #PumpTargetPressure_kgf_cm2 := "FB_WTS_LargePumpPressureSequence_DB".PIDTarget;
+    END_IF;
+ELSIF "FB_WTS_LargePumpPressureSequence_DB".Fault OR #BuildStop OR "DB_WTS_LargePumpPCRequest".Stop OR
+    NOT "DB_WTS_EmergencyStop".PumpPermit THEN
+    #PumpStartRequest[#BuildPumpIndex] := FALSE;
+    #PumpAutoRequest := FALSE;
+    "FB_WTS_LargePumpPressureSequence_DB".FrequencyPulse := FALSE;
+END_IF;
+IF #BuildStop THEN
+    "DB_WTS_LargePumpPCRequest".PumpIndex := 1;
+END_IF;
+
+// DN25 自动测试周期调用。
+// 适配层只收集反馈并调用主 FB；不修改手动 HMI 输出。
+IF "DB_WTS_HMI_DN25".OutputCommand THEN
+    "SMART_DO_5" := "SMART_DO_5" OR BYTE#16#10; // DN25 夹装台通电：SMART_DO_5 bit4 -> SR40 Q17.4
+ELSE
+    "SMART_DO_5" := "SMART_DO_5" AND BYTE#16#EF; // DN25 夹装台断电：清 bit4
+END_IF;
+IF "DB_WTS_HMI_DN50".OutputCommand THEN
+    "SMART_DO_5" := "SMART_DO_5" OR BYTE#16#20; // DN50 夹装台通电：SMART_DO_5 bit5 -> SR40 Q17.5
+ELSE
+    "SMART_DO_5" := "SMART_DO_5" AND BYTE#16#DF; // DN50 夹装台断电：清 bit5
+END_IF;
+IF "DB_WTS_HMI_DN100".OutputCommand THEN
+    "SMART_DO_5" := "SMART_DO_5" OR BYTE#16#40; // DN100 夹装台通电：SMART_DO_5 bit6 -> SR40 Q17.6
+ELSE
+    "SMART_DO_5" := "SMART_DO_5" AND BYTE#16#BF; // DN100 夹装台断电：清 bit6
+END_IF;
+
+// 变频器控制总使能；现场未完成联调时必须保持 FALSE。
+"DB_WTS_VFD_ManualAO".Data.CommissioningEnable := "DB_WTS_EmergencyStop".PumpPermit;
+
+// 选择新鲜的 P3/P2 压力及其样本序号；输出只在本扫描传给 T1 PID。
+// OB1 TEMP 需声明：PIDSelectedSensor : USINT；PIDSelectedPressure : REAL；
+// PIDSelectedSampleCount : UDINT；PIDInputValid : BOOL。
+"FB_WTS_T1_PressureInput_DB"(
+                              P3_Valid := "DB_WTS_Engineering".Pressure[3].Valid,
+                              P3_kgf_cm2 := "DB_WTS_Engineering".Pressure[3].Pressure_kgf_cm2,
+                              P3_SampleCount := "DB_WTS_RS485".PressureSampleCount[3],
+                              P3_SampleValid := "DB_WTS_RS485".Pressure[3].PollOk,
+                              P2_Valid := "DB_WTS_Engineering".Pressure[2].Valid,
+                              P2_kgf_cm2 := "DB_WTS_Engineering".Pressure[2].Pressure_kgf_cm2,
+                              P2_SampleCount := "DB_WTS_RS485".PressureSampleCount[2],
+                              P2_SampleValid := "DB_WTS_RS485".Pressure[2].PollOk,
+                              SelectedSensor => #PIDSelectedSensor,
+                              SelectedPressure_kgf_cm2 => #PIDSelectedPressure,
+                              SelectedSampleCount => #PIDSelectedSampleCount,
+                              InputValid => #PIDInputValid);
+
+// T1 压力 PID：根据 P3/P2 有效压力调节总路 T1 的 AO_Command_pct[0]。
+// 大泵频率只由压力-频率映射表或手动频率请求给定，不再进入此 PID。
+"FB_WTS_T1_PressurePID_DB"(
+                                Enable := #PumpAutoRequest AND "DB_WTS_EmergencyStop".PumpPermit AND
+                                   NOT ((("DB_WTS_DN100_AutoTest".State = 6) AND ("DB_WTS_DN100_AutoTest".SubStep = 20)) OR
+                                    "DB_WTS_DN100_AutoTest".Request.T1Preset OR
+                                    (("DB_WTS_DN25_AutoTest".State = 6) AND ("DB_WTS_DN25_AutoTest".SubStep = 20)) OR
+                                    (("DB_WTS_DN50_AutoTest".State = 6) AND ("DB_WTS_DN50_AutoTest".SubStep = 20)) OR
+                                    (("DB_WTS_DN25_AutoTest".State = 7) AND "DB_WTS_DN25_AutoTest".Request.T1Preset) OR
+                                    (("DB_WTS_DN50_AutoTest".State = 7) AND "DB_WTS_DN50_AutoTest".Request.T1Preset)),
+                            Target_kgf_cm2 := #PumpTargetPressure_kgf_cm2,
+                            Pressure_kgf_cm2 := #PIDSelectedPressure,
+                            PressureValid := #PIDInputValid,
+                            PressureSampleCount := #PIDSelectedSampleCount,
+                            PressureSensor := #PIDSelectedSensor,
+                            Position_pct := "DB_WTS_Engineering".RegValve.Position_pct,
+                            PositionValid := "DB_WTS_Engineering".RegValve.PositionValid,
+                            Data := "DB_WTS_T1_PressurePID".Data);
+
+IF "DB_WTS_T1_PressurePID".Data.Active AND
+   "DB_WTS_T1_PressurePID".Data.OutputValid THEN
+   "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[0] :=
+       "DB_WTS_T1_PressurePID".Data.Output_pct;
+   "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[0] := TRUE;
+END_IF;
+
+// 大泵启停与 AO 频率写入解耦：RUN 不等待 AOWriteDone。
+"FB_WTS_VFD_ManualAO_DB"(RemoteIOReady := TRUE,
+                          PCControlEnable := TRUE,
+                          PCFrequency_Hz := #PumpFrequencyRequest_Hz,
+                          PCApplyRequest := #PumpFrequencyApplyRequest,
+                          PCRunRequest := #PumpStartRequest,
+                          Data := "DB_WTS_VFD_ManualAO".Data,
+                          RunDO => #PumpRunDO);
+
+"Q0_0" := #PumpRunDO[0] AND "DB_WTS_EmergencyStop".PumpPermit; // 小泵运行输出
+"Q0_1" := #PumpRunDO[1] AND "DB_WTS_EmergencyStop".PumpPermit; // 大泵运行输出

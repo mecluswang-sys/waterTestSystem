@@ -1,0 +1,124 @@
+TYPE "WTS_ManualHighLeakResult"
+VERSION : 0.1
+   STRUCT
+      StartPressure : Real;
+      EndPressure : Real;
+      Drop : Real;
+      Limit : Real;
+      Status : USInt;
+   END_STRUCT;
+END_TYPE
+
+FUNCTION "FC_WTS_HighLeakIsolate" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      ClosingIsolation : Bool;
+      InletClosed : Bool;
+      IsolationClosed : Bool;
+   END_VAR
+   VAR_OUTPUT
+      InletLost : Bool;
+      CloseInlet : Bool;
+      CloseIsolation : Bool;
+   END_VAR
+BEGIN
+   #InletLost := #ClosingIsolation AND NOT #InletClosed;
+   #CloseInlet := NOT #ClosingIsolation AND NOT #InletClosed;
+   #CloseIsolation := #ClosingIsolation AND #InletClosed AND NOT #IsolationClosed;
+   #FC_WTS_HighLeakIsolate := #InletClosed AND (NOT #ClosingIsolation OR #IsolationClosed);
+END_FUNCTION
+
+FUNCTION_BLOCK "FB_WTS_ManualHighLeak"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Step : Int;
+      InletClosed : Bool;
+      IsolationClosed : Bool;
+      CoilOn : Bool;
+      AirOn : Bool;
+      SampleGood : Bool;
+      SampleSeq : UDInt;
+      SampleMs : UDInt;
+      Pressure : Real;
+      NowMs : UDInt;
+      HighLeakMs : UDInt;
+      SampleGapMs : UDInt;
+      HighDropMax : Real;
+   END_VAR
+   VAR_OUTPUT
+      NextStep : Int;
+      CloseInlet : Bool;
+      CloseIsolation : Bool;
+      Done : Bool;
+      ErrorCode : Int;
+      Result : "WTS_ManualHighLeakResult";
+   END_VAR
+   VAR
+      DurationMs : UDInt;
+      GapMs : UDInt;
+      LastSeq : UDInt;
+      StartSampleMs : UDInt;
+      Window : "FB_WTS_PressureWindow";
+   END_VAR
+   VAR_TEMP
+      IsolationReady : Bool;
+      InletLost : Bool;
+   END_VAR
+BEGIN
+   #NextStep := #Step;
+   #CloseInlet := FALSE;
+   #CloseIsolation := FALSE;
+   #Done := FALSE;
+   #ErrorCode := 0;
+   CASE #Step OF
+      50:
+         #Result.Status := USINT#0;
+         #Result.Limit := #HighDropMax;
+         #DurationMs := #HighLeakMs;
+         #GapMs := #SampleGapMs;
+         IF (#DurationMs = UDINT#0) OR (#GapMs = UDINT#0) OR NOT (#Result.Limit >= 0.0) THEN
+            #ErrorCode := 4;
+         ELSIF NOT #CoilOn AND NOT #AirOn THEN
+            #NextStep := 51;
+         END_IF;
+      51,52:
+         IF #CoilOn OR #AirOn THEN #ErrorCode := 5;
+         ELSE
+            #IsolationReady := "FC_WTS_HighLeakIsolate"(ClosingIsolation := #Step = 52,
+               InletClosed := #InletClosed, IsolationClosed := #IsolationClosed, InletLost => #InletLost,
+               CloseInlet => #CloseInlet, CloseIsolation => #CloseIsolation);
+            IF #InletLost THEN #ErrorCode := 5;
+            ELSIF #IsolationReady THEN
+               IF #Step = 52 THEN #LastSeq := #SampleSeq; END_IF;
+               #NextStep := #Step + 1;
+            END_IF;
+         END_IF;
+      53,54:
+         IF NOT #InletClosed OR NOT #IsolationClosed OR #CoilOn OR #AirOn THEN
+            #ErrorCode := 5;
+         ELSIF NOT #SampleGood OR (#SampleMs > #NowMs) OR ((#NowMs - #SampleMs) > #GapMs) THEN
+            #ErrorCode := 4;
+         ELSIF #Step = 53 THEN
+            IF (#SampleSeq <> UDINT#0) AND (#SampleSeq <> #LastSeq) THEN
+               #StartSampleMs := #SampleMs;
+               #Window(Capture := TRUE, NowMs := #NowMs, Pressure := #Pressure,
+                  DurationMs := #DurationMs, Limit := #Result.Limit, Proof := FALSE);
+               #Result.StartPressure := #Window.StartPressure;
+               #NextStep := 54;
+            END_IF;
+         ELSIF (#SampleMs < #StartSampleMs) OR (#NowMs < #Window.StartMs) THEN
+            #ErrorCode := 4;
+         ELSE
+            #Window(Capture := FALSE, NowMs := #NowMs, Pressure := #Pressure,
+               DurationMs := #DurationMs, Limit := #Result.Limit, Proof := FALSE);
+            IF #Window.Done THEN
+               #Result.EndPressure := #Window.EndPressure;
+               #Result.Drop := #Window.Drop;
+               #Result.Status := SEL(G := #Window.Failed, IN0 := USINT#1, IN1 := USINT#2);
+               #Done := TRUE;
+            END_IF;
+         END_IF;
+   END_CASE;
+END_FUNCTION_BLOCK

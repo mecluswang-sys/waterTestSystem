@@ -32,7 +32,7 @@ PC 是全系统总览及全局控制入口，通过 Snap7 连接 PLC 桥接 DB �
 - 历史数据库复用旧设备历史表，在有效快照下每秒保存一次；右侧连接区单独显示历史保存状态。
 - 参数先写，序号最后写，等待 PLC 确认；写入异常或 3 秒无确认进入“结果未知”，锁定写入，不自动重试。重新连接前必须核对现场状态。
 
-泵映射尚未确认：旧接入草案曾把泵频率放在 `QW96/QW98`，但最新 [调压阀 AO/AI 映射](1212C调压阀AO_AI映射_TIA_V20.md) 已将这两路分配给本地调压阀 T0/T1；[双变频器说明](archive/legacy-pressure-pid/双变频器PID与DAM远程IO接入说明.md) 又描述泵由站号 99 的远程 I/O 控制。故不得把旧泵地址示例用于现场，也不得直接把泵请求接到 `%Q`。桥接 FB 的 `PumpMappingValid` 必须接常量 `FALSE`，直到泵的实际 I/O、状态含义、频率通道及唯一输出仲裁均由现场确认。此时桥接仍可汇总其余传感器、球阀和调压阀数据；泵状态显示“映射未确认”，泵命令被 PLC 拒绝。总路压力 P1～P3 现已纳入轮询，其中 P2 为小表，其余压力站为高精度大表。尚未实现全部打开、全部关闭、系统自检和自动试验流程。
+泵运行反馈与泵控制映射分开：OB1 将 `%I0.0/%I0.1` 写入 `DB_WTS_Engineering.PumpRunning[0..1]`，`PumpStatusValid` 标记反馈有效。PC 快照 Buffer[352]/[353] 发布运行状态，Buffer[383].bit0/bit1 发布有效位；即使 `PumpMappingValid=FALSE`，界面仍显示真实 I0 运行/停止状态，但泵启停/频率控制保持禁用。旧泵频率输出映射仍待现场核验，不得直接把泵请求接到 `%Q`。总路压力 P1～P3 现已纳入轮询，其中 P2 为小表，其余压力站为高精度大表。
 
 重要：PC 桥接只写自己的请求缓冲区，不直接写物理输出。调压阀 T0..T6 均按当前模拟量通道映射走 PLC 请求适配，泵输出映射则单独保持禁用，不能把泵映射状态与调压阀地址混为一谈。
 
@@ -48,18 +48,17 @@ PC 是全系统总览及全局控制入口，通过 Snap7 连接 PLC 桥接 DB �
 
 OB1 每周期只调用一次 PC 总览 FB。顺序应为：RS485 原始采集及 `MB_MASTER` → 调压阀 AI/AO 换算 → SR40 反馈解码 → 控制权/联锁仲裁 → 球阀反馈/工程量聚合 → PC 总览 FB → 原球阀/模拟量执行 FB 与唯一物理输出映射。PC FB 从多个既有 DB 读取，只写 `DB_WTS_PC_Overview.Buffer` 及获许可的请求适配字段，不替代原设备 FB。发布上一周期工程结果最多造成一个扫描延迟；发布周期约 100 ms，请求处理每扫描执行。
 
-输入 `PcPermit[0..3]` 对应总管、DN25、DN50、DN100，必须由 PLC 仲裁器计算。初次导入全部保持 FALSE，不能为使按钮可点而固定 TRUE。
+输入 `ManualControlAllowed` 是唯一 PC 手动模式状态：自动测试占用设备时为 FALSE，自动流程待机时为 TRUE。急停由独立安全链处理；阀门自身 Busy/故障仍由阀控块检查。
 
-桥接块输入另有 `PumpStatus[0..3]` 和 `PumpMappingValid`。当前接入必须将 `PumpMappingValid := FALSE`；此时 SCL 会清零泵状态/频率发布、拒绝泵启停/频率请求，并把 Buffer[362] 发布为 0。不要为了消除 UI 提示而置 TRUE。只有泵 I/O 地址冲突解决、四个状态位含义确认、频率输出范围确认且 PLC 唯一写入仲裁已验收后，才可接真实状态并启用映射。
+桥接块只保留 `PumpMappingValid` 作为控制许可，不再接收临时 `PumpStatus` 输入。`PumpMappingValid=FALSE` 时，Buffer[362] 为 0，泵启停/频率请求仍被拒绝；但来自总工程 DB 的 I0 状态继续发布显示。
 
-OB1 调用形式如下，实例 DB 由 TIA 生成；`#PcPermit` 必须先由实际模式、独占控制权和安全联锁仲裁得到，不能在此固定写 TRUE。阀控 UDT 不再包含全局 Enable 或单阀许可字段：
+OB1 调用形式如下，实例 DB 由 TIA 生成；`#ManualControlAllowed` 必须来自自动测试 State/SubStep，不能固定写 TRUE。阀控 UDT 不再包含全局 Enable 或单阀许可字段：
 
 ```scl
 // MoveTimeout[1..15] 的 DB 起始值为 40 秒；逐阀核对规格与实际行程。
 
 "FB_WTS_PC_Overview_DB"(
-    PcPermit := #PcPermit,
-    PumpStatus := #PumpStatus,
+    ManualControlAllowed := #ManualControlAllowed,
     PumpMappingValid := FALSE,
     PumpStartRequest => #PumpPcStartRequest,
     PumpFrequencyRequest_Hz => #PumpPcFrequencyRequest_Hz);
@@ -67,7 +66,7 @@ OB1 调用形式如下，实例 DB 由 TIA 生成；`#PcPermit` 必须先由实�
 // 后续再调用 FB_WTS_SR40_ValveControl_DB，并按唯一输出映射写回 SMART_DO。
 ```
 
-OB 临时变量需声明为 `PcPermit : ARRAY[0..3] OF BOOL`、`PumpStatus : ARRAY[0..3] OF BOOL`、`PumpPcStartRequest : ARRAY[0..1] OF BOOL`、`PumpPcFrequencyRequest_Hz : ARRAY[0..1] OF REAL`；PC 许可必须由现场仲裁逻辑生成。当前泵映射保持禁用，泵状态临时量不参与快照，泵请求输出不得直接赋给 Q/QW。
+OB 临时变量需声明为 `ManualControlAllowed : BOOL`、`PumpPcStartRequest : ARRAY[0..1] OF BOOL`、`PumpPcFrequencyRequest_Hz : ARRAY[0..1] OF REAL`。泵状态从 `DB_WTS_Engineering` 发布；泵请求输出不得直接赋给 Q/QW。
 
 升级时同步重新生成球阀控制 UDT、DB、单阀及聚合 FB、PC/HMI 适配器并更新实例 DB；删除现有 TIA 程序对旧 `ValvePermit` 的赋值和引用。UDT 布局已变化，核对绝对地址、监控表及现场参数，不要在未核实参数时直接覆盖运行中的数据。PC 或 HMI 许可撤销由各自适配器清零它所持有的命令；其他直接写入 `Command` 的来源必须由现场仲裁器负责撤权停阀，不能依赖已删除的字段。
 
@@ -94,25 +93,24 @@ DB 仅含 `Buffer : ARRAY[0..511] OF BYTE`，避免猜测 UDT 对齐。多字节
 | 208..237 | PLC → PC | S1..S15，每个 2 字节：State、FaultCode |
 | 240..323 | PLC → PC | T1..T7，每个 12 字节 |
 | 336..350 | PLC → PC | S1..S15 的 Busy，各占 1 字节 |
-| 352 | PLC → PC | 泵 1 状态，bit0/1=经现场确认的运行/故障状态；映射无效时清零 |
-| 353 | PLC → PC | 泵 2 状态，bit0/1=经现场确认的运行/故障状态；映射无效时清零 |
-| 354..357 | PLC → PC | 泵 1 频率给定，IEEE754 REAL，Hz；映射无效时为 0 |
-| 358..361 | PLC → PC | 泵 2 频率给定，IEEE754 REAL，Hz；映射无效时为 0 |
-| 362 | PLC → PC | 泵映射有效标记；必须为 0，直到现场 I/O 映射与输出仲裁验收完成 |
+| 352 | PLC → PC | 小泵运行反馈，bit0=`DB_WTS_Engineering.PumpRunning[0]`（I0.0） |
+| 353 | PLC → PC | 大泵运行反馈，bit0=`DB_WTS_Engineering.PumpRunning[1]`（I0.1） |
+| 354..357 | PLC → PC | 小泵频率给定，IEEE754 REAL，Hz；控制映射无效时为 0 |
+| 358..361 | PLC → PC | 大泵频率给定，IEEE754 REAL，Hz；控制映射无效时为 0 |
+| 362 | PLC → PC | 泵控制映射许可；只门控泵命令，不门控运行状态显示 |
+| 383 | PLC → PC | 运行反馈有效位：bit0 小泵 I0.0，bit1 大泵 I0.1 |
 | 363..365 | PLC → PC | DN25/DN50/DN100 气路电磁阀命令状态：0=关，1=开 |
 | 366 | PLC → PC | DN25 夹装台输出接口标记：`16#D1` 表示支持操作 7 |
 | 367 | PLC → PC | DN25 夹装台输出命令：0=断电，1=持续输出；不是阀位反馈 |
 | 368 | PLC → PC | DN50/DN100 夹装台接口标记：`16#D2` 表示支持操作 7 |
 | 369..370 | PLC → PC | DN50、DN100 夹装台输出命令：0=断电，1=持续输出；不是阀位反馈 |
 | 384..385 | PC → PLC | 客户端版本 UInt=1 |
-| 386 | PC → PLC | 操作 1 球阀、2 球阀复位、3 调压阀、4 泵启停、5 泵频率、6 气路电磁阀、7 夹装台输出 |
-| 387 | PC → PLC | 设备编号：球阀 1..15、调压阀 1..7、泵 1=小泵/2=大泵、气路阀 1=DN25/2=DN50/3=DN100、夹装台 25/50/100 |
-| 388..391 | PC → PLC | Real 参数：球阀 0/1/2=停/开/关，复位 0，开度 0..100，泵启停 0/1，泵频率 0..50 Hz，气路阀 0=关/1=开 |
-| 392..395 | PC → PLC | UDInt 提交序号，最后独立写入 |
-| 400..403 | PLC → PC | 确认序号 |
-| 404 | PLC → PC | 结果：0接收、1无许可/交接、2参数错误、3其他设备条件、4动作中、5版本不符、6保留（旧版单阀许可）、7 SR40 未就绪、8阀反馈无效/限位冲突、9动作超时未配置、10阀已有故障 |
-| 405 | PLC → PC | 请求准备中，不是执行器 Busy |
-| 508..511 | PLC → PC | 快照尾序号 |
+| 406..407 | PLC → PC | 自动测试趋势索引能力：`A5 D2` 为三线普通自动索引；`A5 D1` 为旧 DN25 索引 |
+| 408..411 | PLC → PC | 当前/最近运行 `RunID`，UDInt 大端序；无测试时为 0 |
+| 412 | PLC → PC | 当前自动测试 `State` |
+| 413 | PLC → PC | 当前自动测试 `SubStep` |
+| 414 | PLC → PC | 当前自动测试结果：0=未完成，1=PASS，2=FAIL，3=ABORT，4=FAULT |
+| 415 | PLC → PC | D2 作业工位：`25`、`50`、`100`；`0` 表示无普通自动作业。D1 不读取该字节 |
 
 传感器记录：相对 0..3 Real，4 Valid，5 ErrorCode，6..7 保留。记录索引 0..17=P1..P18，18..20=温度21..23，21..23=流量25..27。
 

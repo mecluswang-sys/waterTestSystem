@@ -1,0 +1,127 @@
+﻿FUNCTION_BLOCK "FB_WTS_PressureWindow"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.2
+
+VAR_INPUT
+    Reset       : Bool;
+    Capture     : Bool;
+    NowMs       : UDInt;
+    Pressure    : Real;
+    DurationMs  : UDInt;
+    Limit       : Real;
+    Proof       : Bool;
+END_VAR
+
+VAR_OUTPUT
+    StartMs       : UDInt;
+    StartPressure : Real;
+    EndPressure   : Real;
+    SignedDrop    : Real;
+    Drop          : Real;
+    Failed        : Bool;
+    Done          : Bool;
+END_VAR
+
+VAR
+    Active : Bool;
+END_VAR
+
+BEGIN
+
+    // =====================================================
+    // 1. 测量窗口复位
+    // =====================================================
+
+    IF #Reset THEN
+
+        #Active := FALSE;
+
+        #StartMs := UDINT#0;
+        #StartPressure := 0.0;
+        #EndPressure := 0.0;
+
+        #SignedDrop := 0.0;
+        #Drop := 0.0;
+
+        #Failed := FALSE;
+        #Done := FALSE;
+
+        RETURN;
+
+    END_IF;
+
+
+    // =====================================================
+    // 2. 捕获测量起始压力和时间
+    // =====================================================
+
+    IF #Capture THEN
+
+        #StartMs := #NowMs;
+
+        #StartPressure := #Pressure;
+        #EndPressure := #Pressure;
+
+        #SignedDrop := 0.0;
+        #Drop := 0.0;
+
+        #Failed := FALSE;
+        #Done := FALSE;
+
+        #Active := TRUE;
+
+    END_IF;
+
+
+    // =====================================================
+    // 3. 未启动测量窗口时禁止计算结果
+    // =====================================================
+
+    IF NOT #Active THEN
+
+        #Done := FALSE;
+        #Failed := FALSE;
+
+        RETURN;
+
+    END_IF;
+
+
+    // =====================================================
+    // 4. 更新当前压力
+    // =====================================================
+
+    #EndPressure := #Pressure;
+
+
+    // =====================================================
+    // 5. 耐压测试
+    //
+    // 保留原程序的耐压判定函数。
+    // =====================================================
+
+    IF #Proof THEN
+
+        #SignedDrop := #StartPressure - #EndPressure;
+	#Failed := "FC_WTS_ProofFail"(SignedDrop := #SignedDrop, Limit := #Limit, DropMagnitude => #Drop);
+
+    ELSE
+
+        // ================================================
+        // 6. 泄漏测试
+        // ================================================
+
+        #Failed := "FC_WTS_HighLeakFail"(StartPressure := #StartPressure,EndPressure := #EndPressure,Limit := #Limit,Drop => #Drop);
+
+        #SignedDrop := #Drop;
+
+    END_IF;
+
+
+    // =====================================================
+    // 7. 测量时间完成判定
+    // =====================================================
+
+    #Done := "FC_WTS_MeasureWindowElapsed"(StartMs := #StartMs,NowMs := #NowMs,DurationMs := #DurationMs);
+
+END_FUNCTION_BLOCK

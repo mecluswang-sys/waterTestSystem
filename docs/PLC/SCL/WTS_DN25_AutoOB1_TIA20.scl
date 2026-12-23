@@ -1,0 +1,335 @@
+﻿// DN25 自动测试 OB1 适配层：集中整理产品目标、现场反馈、测量样本和设备请求。
+// 每个周期仅调用一次；不写物理输出。自动测试请求在独立执行器仲裁完成前必须只运行到“拒绝开始”。
+DATA_BLOCK "DB_WTS_DN25_AutoOB1"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      NowMs : UDInt;
+      RuntimeMemory : LReal;
+      RuntimeInitialized : Bool;
+      RuntimeFractionMs : LReal;
+      Candidate : "WTS_BranchRunRecipe";
+      Field : "WTS_BranchScanFeedback";
+      Sensor : Array[1..9] of "WTS_MSample";
+      Boundary : "WTS_MBoundary";
+      SampleInitialized : Bool;
+      PreviousToggle : Array[1..9] of Bool;
+      SampleSequence : Array[1..9] of UDInt;
+      SampleTimeMs : Array[1..9] of UDInt;
+      RecipeReady : Bool;
+      StartReady : Bool;
+      BlockCode : Int;
+   END_VAR
+BEGIN
+   // 固定工艺边界；产品压力与泄漏限值由 PC 当前已提交配方覆盖。
+   Candidate.MinPressure[1] := 0.5;
+   Candidate.MaxPressure[1] := 25.0;
+   Candidate.MinPressure[2] := 0.5;
+   Candidate.MaxPressure[2] := 25.0;
+   Candidate.MinPressure[3] := 0.5;
+   Candidate.MaxPressure[3] := 25.0;
+   Candidate.MinHz := 5.0;
+   Candidate.MaxHz := 40.0;
+   Candidate.PurgeDuration := T#15s;
+   Candidate.StepTimeout := T#120s;
+   Candidate.BuildTimeout := T#120s;
+   Boundary.CapabilityOK := TRUE;
+END_DATA_BLOCK
+
+FUNCTION "FC_WTS_DN25_AutoOB1" : Void
+VERSION : 0.1
+   VAR_TEMP
+      Index : Int;
+      SampleToggle : Bool;
+      Pressure : Int;
+      DeltaMs : UDInt;
+      ElapsedMs : LReal;
+      WasTerminal : Bool;
+      LifetimeStartRequested : Bool;
+   END_VAR
+BEGIN
+   #ElapsedMs := RUNTIME("DB_WTS_DN25_AutoOB1".RuntimeMemory) * LREAL#1000.0;
+   #DeltaMs := UDINT#0;
+   IF "DB_WTS_DN25_AutoOB1".RuntimeInitialized AND (#ElapsedMs >= LREAL#0.0) THEN
+      #ElapsedMs := #ElapsedMs + "DB_WTS_DN25_AutoOB1".RuntimeFractionMs;
+      #DeltaMs := DINT_TO_UDINT(TRUNC(#ElapsedMs));
+      "DB_WTS_DN25_AutoOB1".RuntimeFractionMs := #ElapsedMs - UDINT_TO_LREAL(#DeltaMs);
+   END_IF;
+   "DB_WTS_DN25_AutoOB1".RuntimeInitialized := TRUE;
+   IF (UDINT#4294967295 - "DB_WTS_DN25_AutoOB1".NowMs) < #DeltaMs THEN
+      "DB_WTS_DN25_AutoOB1".NowMs := UDINT#0;
+   ELSE
+      "DB_WTS_DN25_AutoOB1".NowMs := "DB_WTS_DN25_AutoOB1".NowMs + #DeltaMs;
+   END_IF;
+
+   // 只在待机时装载固定测量方法，运行中由主状态机锁存本轮配方。
+   IF "DB_WTS_DN25_AutoTest".State = 0 THEN
+      "FC_WTS_LoadMeasureMethod"(Recipe := "DB_WTS_DN25_AutoOB1".Candidate.Measure);
+   END_IF;
+
+   // PC 只提交目标，不触发自动测试；主 FB 在 Start 时锁存。
+   "DB_WTS_DN25_AutoOB1".Candidate.HighPressureTarget := "FB_WTS_PC_Overview_DB".HighPressureTarget;
+   "DB_WTS_DN25_AutoOB1".Candidate.LowPressureTarget := "FB_WTS_PC_Overview_DB".LowPressureTarget;
+   
+   "DB_WTS_DN25_AutoOB1".Candidate.TargetVersion := "FB_WTS_PC_Overview_DB".DN25TargetVersion;
+   IF "DB_WTS_DN25_AutoOB1".Candidate.TargetVersion <> 0 THEN
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.RecipeVersion := "DB_WTS_DN25_AutoOB1".Candidate.TargetVersion;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.ProofMs := "FB_WTS_PC_Overview_DB".Measure[1].ProofMs;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.ProofDropMax := "FB_WTS_PC_Overview_DB".Measure[1].ProofDropMax;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.HighLeakMs := "FB_WTS_PC_Overview_DB".Measure[1].HighLeakMs;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.HighDropMax := "FB_WTS_PC_Overview_DB".HighLimit;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.LowLeakMs := "FB_WTS_PC_Overview_DB".Measure[1].LowLeakMs;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.LowLimit := "FB_WTS_PC_Overview_DB".Measure[1].LowLimit;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.ProofPoint := USINT#8;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.PressureId := 7;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.ProofId := 8;
+      "DB_WTS_DN25_AutoOB1".Candidate.Measure.PressureUnit := 1;
+   END_IF;
+   "DB_WTS_DN25_AutoOB1".Field.RunToken := "DB_WTS_DN25_AutoOB1".Candidate.TargetVersion;
+
+   // 汇总安全许可、泵运行、阀反馈和夹具输出实况，不以请求回显代替反馈。
+   // 已核实的事实信号。
+   "DB_WTS_DN25_AutoOB1".Field.SafetyOK := "DB_WTS_EmergencyStop".PumpPermit;
+   "DB_WTS_DN25_AutoOB1".Field.DevicesOK := "DB_WTS_SR40_ValveFeedback".Data.SR40Ready;
+   "DB_WTS_DN25_AutoOB1".Field.PumpRunning := SEL(G := "DB_WTS_LargePumpPCRequest".PumpIndex = 0, IN0 := "I0_1", IN1 := "I0_0");
+   "DB_WTS_DN25_AutoOB1".Field.StartPressureOK := "DB_WTS_Engineering".Branch[1].Pressure[1].Valid;
+   "DB_WTS_DN25_AutoOB1".Field.AirCommand := "DB_WTS_SR40_ValveControl".Data.AirCommand[1];
+   "DB_WTS_DN25_AutoOB1".Boundary.CoilOn := "DB_WTS_HMI_DN25".OutputCommand;
+   FOR #Index := 5 TO 8 DO
+      "DB_WTS_DN25_AutoOB1".Field.ValveState[#Index] := "DB_WTS_SR40_ValveFeedback".Data.ValveState[#Index];
+      "DB_WTS_DN25_AutoOB1".Field.ValveValid[#Index] := "DB_WTS_SR40_ValveFeedback".Data.ValveDataValid[#Index];
+      "DB_WTS_DN25_AutoOB1".Field.ValveBusy[#Index] := "DB_WTS_SR40_ValveControl".Data.Busy[#Index];
+      "DB_WTS_DN25_AutoOB1".Field.ValveFault[#Index] := "DB_WTS_SR40_ValveControl".Data.FaultCode[#Index];
+   END_FOR;
+
+   // SafetyOK、DevicesOK、PumpRunning、各过程许可、阀反馈和测量数据必须使用真实信号。
+   "DB_WTS_DN25_AutoOB1".Field.Exclusive :=
+      NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs AND
+      NOT ("DB_WTS_DN50_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN50_ManualHMI".Step)) AND
+      NOT ("DB_WTS_DN100_ManualHMI".Busy AND "FC_WTS_ManualLeakStep"(Step := "DB_WTS_DN100_ManualHMI".Step)) AND
+      ("FB_WTS_PC_Overview_DB".AcceptedRecipeLine = 25) AND
+      ("DB_WTS_DN50_AutoTest".State = 0) AND ("DB_WTS_DN50_AutoTest".SubStep <> 20) AND
+      ("DB_WTS_DN100_AutoTest".State = 0) AND ("DB_WTS_DN100_AutoTest".SubStep <> 20);
+
+    // 工程值来自工程量 DB；自动测试专用序号只在对应 RS485 SampleToggle 变化时递增。
+   "DB_WTS_DN25_AutoOB1".Sensor[1].Id := 25;
+   "DB_WTS_DN25_AutoOB1".Sensor[1].Value := "DB_WTS_Engineering".Branch[1].Flow.Flow_m3h;
+   "DB_WTS_DN25_AutoOB1".Sensor[1].Unit := 2;
+   "DB_WTS_DN25_AutoOB1".Sensor[1].Good := "DB_WTS_Engineering".Branch[1].Flow.Valid;
+
+   "DB_WTS_DN25_AutoOB1".Sensor[2].Id := 21;
+   "DB_WTS_DN25_AutoOB1".Sensor[2].Value := "DB_WTS_Engineering".Branch[1].Temperature.Temperature_C;
+   "DB_WTS_DN25_AutoOB1".Sensor[2].Unit := 3;
+   "DB_WTS_DN25_AutoOB1".Sensor[2].Good := "DB_WTS_Engineering".Branch[1].Temperature.Valid;
+
+   FOR #Pressure := 4 TO 8 DO
+      #Index := #Pressure;
+      "DB_WTS_DN25_AutoOB1".Sensor[#Index].Id := #Pressure;
+      "DB_WTS_DN25_AutoOB1".Sensor[#Index].Value :=
+         "DB_WTS_Engineering".Branch[1].Pressure[#Pressure - 3].Pressure_kgf_cm2;
+      "DB_WTS_DN25_AutoOB1".Sensor[#Index].Unit := 1;
+      "DB_WTS_DN25_AutoOB1".Sensor[#Index].Good :=
+         "DB_WTS_Engineering".Branch[1].Pressure[#Pressure - 3].Valid;
+    END_FOR;
+
+   "DB_WTS_DN25_AutoOB1".Sensor[3].Id := 3;
+   "DB_WTS_DN25_AutoOB1".Sensor[3].Value := "DB_WTS_Engineering".Pressure[3].Pressure_kgf_cm2;
+   "DB_WTS_DN25_AutoOB1".Sensor[3].Unit := 1;
+   "DB_WTS_DN25_AutoOB1".Sensor[3].Good := "DB_WTS_Engineering".Pressure[3].Valid;
+   FOR #Index := 1 TO 8 DO
+      CASE #Index OF
+         1: #SampleToggle := "DB_WTS_RS485".Branch[1].Flow.SampleToggle;
+         2: #SampleToggle := "DB_WTS_RS485".Branch[1].Temperature.SampleToggle;
+         3: #SampleToggle := "DB_WTS_RS485".Pressure[3].SampleToggle;
+         ELSE #SampleToggle := "DB_WTS_RS485".Branch[1].Pressure[#Index - 3].SampleToggle;
+      END_CASE;
+      IF "DB_WTS_DN25_AutoOB1".SampleInitialized AND (#SampleToggle <> "DB_WTS_DN25_AutoOB1".PreviousToggle[#Index]) THEN
+         "DB_WTS_DN25_AutoOB1".SampleSequence[#Index] := "DB_WTS_DN25_AutoOB1".SampleSequence[#Index] + UDINT#1;
+         "DB_WTS_DN25_AutoOB1".SampleTimeMs[#Index] := "DB_WTS_DN25_AutoOB1".NowMs;
+      END_IF;
+      "DB_WTS_DN25_AutoOB1".PreviousToggle[#Index] := #SampleToggle;
+      "DB_WTS_DN25_AutoOB1".Sensor[#Index].Seq := "DB_WTS_DN25_AutoOB1".SampleSequence[#Index];
+      "DB_WTS_DN25_AutoOB1".Sensor[#Index].Ms := "DB_WTS_DN25_AutoOB1".SampleTimeMs[#Index];
+   END_FOR;
+   "DB_WTS_DN25_AutoOB1".SampleInitialized := TRUE;
+
+   "DB_WTS_DN25_AutoOB1".Field.HeaderOpenPermit :=
+      "DB_WTS_EmergencyStop".PumpPermit AND "DB_WTS_DN25_AutoOB1".Field.PumpRunning AND
+      "DB_WTS_Engineering".Pressure[3].Valid;
+   "DB_WTS_DN25_AutoOB1".Field.RegulatorPermit :=
+      "DB_WTS_EmergencyStop".PumpPermit AND "DB_WTS_DN25_AutoOB1".Field.PumpRunning;
+   "DB_WTS_DN25_AutoOB1".Field.RegulatorsInPosition :=
+      "DB_WTS_Engineering".RegValve.PositionValid AND
+      (ABS("DB_WTS_Engineering".RegValve.Position_pct - 30.0) <= 1.0) AND
+      "DB_WTS_Engineering".Branch[1].RegValve[0].PositionValid AND
+      (ABS("DB_WTS_Engineering".Branch[1].RegValve[0].Position_pct - 100.0) <= 1.0)
+      // AND "DB_WTS_Engineering".Branch[1].RegValve[1].PositionValid AND
+      // (ABS("DB_WTS_Engineering".Branch[1].RegValve[1].Position_pct - 100.0) <= 1.0)
+      ;
+   "DB_WTS_DN25_AutoOB1".Field.AdmitPressureOK :=
+      "DB_WTS_Engineering".Pressure[3].Valid AND
+      "DB_WTS_SR40_ValveFeedback".Data.ValveState[6] = USINT#2;
+   "DB_WTS_DN25_AutoOB1".Field.PathVerified :=
+      "DB_WTS_SR40_ValveFeedback".Data.ValveState[5] = USINT#3 AND
+      "DB_WTS_SR40_ValveFeedback".Data.ValveState[6] = USINT#3 AND
+      "DB_WTS_SR40_ValveFeedback".Data.ValveState[7] = USINT#3 AND
+      "DB_WTS_SR40_ValveFeedback".Data.ValveState[8] = USINT#3;
+   "DB_WTS_DN25_AutoOB1".Field.SetpointAccepted :=
+      "DB_WTS_T1_PressurePID".Data.Active AND
+      "DB_WTS_T1_PressurePID".Data.OutputValid;
+   "DB_WTS_DN25_AutoOB1".Field.StabilityWindowOK :=
+      "DB_WTS_DN25_AutoOB1".Field.SetpointAccepted AND
+      "DB_WTS_T1_PressurePID".Data.Locked AND
+      "DB_WTS_Engineering".Pressure[3].Valid;
+   "DB_WTS_DN25_AutoOB1".Field.SwitchPermit := "DB_WTS_DN25_AutoOB1".Field.Exclusive AND "DB_WTS_EmergencyStop".PumpPermit;
+   "DB_WTS_DN25_AutoOB1".Field.LowReconnectOK := "DB_WTS_DN25_AutoOB1".Field.SwitchPermit AND "DB_WTS_SR40_ValveFeedback".Data.ValveState[6] = USINT#2 AND "DB_WTS_SR40_ValveFeedback".Data.ValveState[7] = USINT#2;
+   "DB_WTS_DN25_AutoOB1".Field.DrainReady := "DB_WTS_SR40_ValveFeedback".Data.ValveState[8] = USINT#3;
+   "DB_WTS_DN25_AutoOB1".Field.AirPermit := "DB_WTS_DN25_AutoOB1".Field.SwitchPermit AND "DB_WTS_DN25_AutoOB1".Field.DrainReady AND "DB_WTS_SR40_ValveFeedback".Data.ValveState[7] = USINT#2;
+   "DB_WTS_DN25_AutoOB1".Field.ExitIsolationPermit := "DB_WTS_DN25_AutoOB1".Field.SwitchPermit AND NOT "DB_WTS_HMI_DN25".OutputCommand AND NOT "DB_WTS_SR40_ValveControl".Data.AirCommand[1];
+   "DB_WTS_DN25_AutoOB1".Field.PurgePressureOK := "DB_WTS_Engineering".Branch[1].Pressure[5].Valid;
+   "DB_WTS_DN25_AutoOB1".Field.FinalResidualVerified := "DB_WTS_Engineering".Branch[1].Pressure[1].Valid AND "DB_WTS_Engineering".Branch[1].Pressure[2].Valid AND "DB_WTS_Engineering".Branch[1].Pressure[3].Valid AND "DB_WTS_Engineering".Branch[1].Pressure[4].Valid AND "DB_WTS_Engineering".Branch[1].Pressure[5].Valid;
+   "DB_WTS_DN25_AutoOB1".Field.ExitMatrixComplete := "DB_WTS_DN25_AutoOB1".Field.FinalResidualVerified AND
+      "FC_WTS_ExitValveTargetsReached"(InletClosed := ("DB_WTS_SR40_ValveFeedback".Data.ValveState[6] = USINT#2),
+         IsolationClosed := ("DB_WTS_SR40_ValveFeedback".Data.ValveState[7] = USINT#2),
+         OutletOpen := ("DB_WTS_SR40_ValveFeedback".Data.ValveState[8] = USINT#3));
+   "DB_WTS_DN25_AutoOB1".Boundary.PathOK :=
+      "DB_WTS_DN25_AutoOB1".Field.PathVerified;
+   "DB_WTS_DN25_AutoOB1".Boundary.EnvelopeOK :=
+      "DB_WTS_EmergencyStop".PumpPermit AND
+      "DB_WTS_Engineering".Pressure[3].Valid;
+   "DB_WTS_DN25_AutoOB1".Boundary.StableOK :=
+      "DB_WTS_DN25_AutoOB1".Field.StabilityWindowOK;
+   "DB_WTS_DN25_AutoOB1".Boundary.StartConditionsOK := "DB_WTS_DN25_AutoOB1".Field.SetpointAccepted AND "DB_WTS_DN25_AutoOB1".Field.RegulatorsInPosition AND "DB_WTS_DN25_AutoOB1".Field.PathVerified;
+   "DB_WTS_DN25_AutoOB1".Boundary.CoilOn := "DB_WTS_HMI_DN25".OutputCommand;
+
+
+   // DN25 寿命开始必须由对应 HMI 触发。
+   "DB_WTS_HMI_DN25".LifeOpenCount := "DB_WTS_DN25_Lifetime".SelectedCount;
+   "DB_WTS_HMI_DN25".LifeCountValid := "DB_WTS_DN25_Lifetime".PendingJob <> UDINT#0;
+   "DB_WTS_HMI_DN25".LifeAwaitDecision := FALSE;
+   #LifetimeStartRequested := FALSE;
+   IF "DB_WTS_HMI_DN25".LifeTestAbortRequest THEN
+      IF "DB_WTS_DN25_Lifetime".Active AND ("DB_WTS_DN25_AutoTest".State < 14) THEN
+         "DB_WTS_DN25_AutoTest".Abort := TRUE;
+      END_IF;
+      "DB_WTS_HMI_DN25".LifeTestStartRequest := FALSE;
+      "DB_WTS_HMI_DN25".LifeTestAbortRequest := FALSE;
+   END_IF;
+   IF "DB_WTS_HMI_DN25".LifeTestStartRequest THEN
+      "DB_WTS_HMI_DN25".LifeTestStartRequest := FALSE;
+      IF "DB_WTS_DN25_ManualHMI".OwnsOutputs OR ("DB_WTS_DN25_AutoTest".State <> 0) OR
+         ("DB_WTS_DN25_AutoTest".SubStep <> 10) THEN
+         "DB_WTS_HMI_DN25".LifeResultCode := USINT#3;
+      ELSIF ("DB_WTS_DN25_Lifetime".PendingJob = UDINT#0) OR "DB_WTS_DN25_AutoOB1".Candidate.TargetVersion = UDINT#0 THEN
+         "DB_WTS_HMI_DN25".LifeResultCode := USINT#1;
+      ELSE
+         "DB_WTS_DN25_Lifetime".Active := TRUE;
+         "DB_WTS_DN25_AutoTest".Start := TRUE;
+         #LifetimeStartRequested := TRUE;
+         "DB_WTS_HMI_DN25".LifeResultCode := USINT#0;
+      END_IF;
+   END_IF;
+   IF "DB_WTS_HMI_DN25".LifeTestConfirmRequest THEN
+      "DB_WTS_DN25_AutoTest".Confirm := TRUE;
+      "DB_WTS_HMI_DN25".LifeTestConfirmRequest := FALSE;
+      IF "DB_WTS_DN25_AutoTest".LifetimeRun AND ("DB_WTS_DN25_AutoTest".SubStep = 90) THEN
+         IF "DB_WTS_DN25_Lifetime".PendingJob = "DB_WTS_DN25_Lifetime".StartedJob THEN
+            "DB_WTS_DN25_Lifetime".PendingJob := UDINT#0;
+         END_IF;
+         "DB_WTS_DN25_Lifetime".StartedJob := UDINT#0;
+         "DB_WTS_DN25_Lifetime".SelectedCount := UDINT#0;
+         "DB_WTS_HMI_DN25".LifeOpenCount := UDINT#0;
+         "DB_WTS_HMI_DN25".LifeCountValid := "DB_WTS_DN25_Lifetime".PendingJob <> UDINT#0;
+         "DB_WTS_HMI_DN25".LifeResultCode := USINT#0;
+      END_IF;
+   END_IF;
+
+   // 单次调用主状态机；调用后在下方统一执行其设备请求。
+   #WasTerminal := "DB_WTS_DN25_AutoTest".SubStep = 90;
+   "DB_WTS_DN25_AutoTest"(
+      Line := USINT#25,
+      NowMs := "DB_WTS_DN25_AutoOB1".NowMs,
+      Candidate := "DB_WTS_DN25_AutoOB1".Candidate,
+      Field := "DB_WTS_DN25_AutoOB1".Field,
+      Sensor := "DB_WTS_DN25_AutoOB1".Sensor,
+      Boundary := "DB_WTS_DN25_AutoOB1".Boundary);
+   "DB_WTS_DN25_AutoOB1".BlockCode := "DB_WTS_DN25_AutoTest".StartBlockCode;
+   IF #LifetimeStartRequested AND ("DB_WTS_DN25_AutoOB1".BlockCode <> 0) THEN
+      "DB_WTS_HMI_DN25".LifeResultCode := USINT#3;
+   END_IF;
+   "DB_WTS_DN25_AutoOB1".RecipeReady := "DB_WTS_DN25_AutoTest".RecipeReady;
+   "DB_WTS_DN25_AutoOB1".StartReady := ("DB_WTS_DN25_AutoOB1".BlockCode = 0) AND
+      ("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN25_AutoTest".SubStep = 10) AND
+      ("DB_WTS_DN25_AutoOB1".Field.RunToken <> "DB_WTS_DN25_AutoTest".RunID);
+
+   // 自动运行取得唯一命令权：HMI/PC 的既有命令先处理，本块后接管 DN25 命令区。
+   // Request 是入口脉冲；球阀在 Busy 期间保持命令，到位后本块才清零。
+   // 初始化阶段只处理关闭请求；进入自动运行后由本适配器接管 DN25 命令区。
+   IF "DB_WTS_DN25_AutoTest".Request.WithdrawAir AND ("DB_WTS_DN25_AutoTest".State = 0) THEN
+      IF NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs THEN
+         FOR #Index := 6 TO 8 DO
+            "DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;
+         END_FOR;
+         "DB_WTS_HMI_DN25".OutputCommand := FALSE;
+         "DB_WTS_SR40_ValveControl".Data.AirCommand[1] := FALSE;
+      END_IF;
+   ELSIF ("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN25_AutoTest".SubStep = 20) AND
+      "DB_WTS_DN25_AutoOB1".Field.SwitchPermit AND
+      "DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN
+      IF "DB_WTS_DN25_AutoTest".Request.Coil = USINT#2 THEN
+         "DB_WTS_HMI_DN25".OutputCommand := FALSE;
+      END_IF;
+      IF "DB_WTS_DN25_AutoTest".Request.Air = USINT#2 THEN
+         "DB_WTS_SR40_ValveControl".Data.AirCommand[1] := FALSE;
+      END_IF;
+   ELSIF ("DB_WTS_DN25_AutoTest".State > 0) AND NOT #WasTerminal THEN
+      IF "DB_WTS_DN25_AutoOB1".Field.SwitchPermit AND
+         "DB_WTS_SR40_ValveFeedback".Data.SR40Ready THEN
+         FOR #Index := 5 TO 8 DO
+            IF ("DB_WTS_DN25_AutoTest".State = 17) AND ("DB_WTS_DN25_AutoTest".SubStep <> 10) AND (#Index = 7) THEN CONTINUE; END_IF;
+            IF "DB_WTS_DN25_AutoTest".Request.Ball[#Index] <> USINT#0 THEN
+               "DB_WTS_SR40_ValveControl".Data.Command[#Index] :=
+                  "DB_WTS_DN25_AutoTest".Request.Ball[#Index];
+            ELSIF NOT "DB_WTS_SR40_ValveControl".Data.Busy[#Index] OR
+               (("DB_WTS_DN25_AutoTest".State = 17) AND (#Index = 7)) THEN
+               "DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;
+            END_IF;
+         END_FOR;
+         IF "DB_WTS_DN25_AutoTest".Request.Coil = USINT#1 THEN
+            "DB_WTS_HMI_DN25".OutputCommand := TRUE;
+         ELSIF "DB_WTS_DN25_AutoTest".Request.Coil = USINT#2 THEN
+            "DB_WTS_HMI_DN25".OutputCommand := FALSE;
+         END_IF;
+         IF "DB_WTS_DN25_AutoTest".Request.Air = USINT#1 THEN
+            "DB_WTS_SR40_ValveControl".Data.AirCommand[1] := TRUE;
+         ELSIF "DB_WTS_DN25_AutoTest".Request.Air = USINT#2 THEN
+            "DB_WTS_SR40_ValveControl".Data.AirCommand[1] := FALSE;
+         END_IF;
+         IF "DB_WTS_DN25_AutoTest".Request.T1Preset THEN
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[0] := 30.0;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[0] := TRUE;
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[1] := 100.0;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[1] := TRUE;
+            "DB_WTS_RegValveAnalogIO".Data.AO_Command_pct[2] := 100.0;
+            "DB_WTS_RegValveAnalogIO".Data.AO_UsePercent[2] := TRUE;
+         END_IF;
+      ELSE
+         "DB_WTS_SR40_ValveControl".Data.Command[5] := 0;
+         IF NOT "DB_WTS_EmergencyStop".StopLatched AND NOT "DB_WTS_DN25_ManualHMI".OwnsOutputs THEN
+            FOR #Index := 6 TO 8 DO
+               IF ("DB_WTS_DN25_AutoTest".State = 17) AND ("DB_WTS_DN25_AutoTest".SubStep <> 10) AND (#Index = 7) THEN CONTINUE; END_IF;
+               "DB_WTS_SR40_ValveControl".Data.Command[#Index] := 0;
+            END_FOR;
+         END_IF;
+         "DB_WTS_HMI_DN25".OutputCommand := FALSE;
+         "DB_WTS_SR40_ValveControl".Data.AirCommand[1] := FALSE;
+      END_IF;
+   END_IF;
+   "FC_WTS_DN25_LifeCountOpen"(OutputCommand := "DB_WTS_HMI_DN25".OutputCommand,
+      CountEnable := ("DB_WTS_DN25_AutoTest".State = 4) AND ("DB_WTS_DN25_AutoTest".SubStep = 34));
+   IF (("DB_WTS_DN25_AutoTest".State = 0) AND ("DB_WTS_DN25_AutoTest".SubStep = 10)) OR
+      ("DB_WTS_DN25_AutoTest".State >= 14) THEN
+      "DB_WTS_DN25_Lifetime".Active := FALSE;
+   END_IF;
+   "DB_WTS_HMI_DN25".LifeOpenCount := "DB_WTS_DN25_Lifetime".SelectedCount;
+END_FUNCTION

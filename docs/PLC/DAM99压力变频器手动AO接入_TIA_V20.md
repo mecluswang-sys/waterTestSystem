@@ -22,7 +22,7 @@ VFD 块中的 `AOWriteStart` 保持 Modbus 原始偏移（大泵 `16#0050`、小
 #PumpStatus[1] := %I0.1;
 
 "FB_WTS_PC_Overview_DB"(
-    PcPermit := #PcPermit,
+    ManualControlAllowed := #ManualControlAllowed,
     PumpStatus := #PumpStatus,
     PumpMappingValid := #DualPumpMappingValid,
     PumpStartRequest => #PumpPcStartRequest,
@@ -32,7 +32,7 @@ VFD 块中的 `AOWriteStart` 保持 Modbus 原始偏移（大泵 `16#0050`、小
 "FB_WTS_VFD_ManualAO_DB"(
     RemoteIOReady := #RemoteIOReady,
     RunningFeedback := ARRAY[0..1] OF BOOL["I0.0", "I0.1"],
-    PCControlEnable := #PcPermit[0] AND #DualPumpMappingValid,
+    PCControlEnable := #ManualControlAllowed AND #DualPumpMappingValid,
     PCFrequency_Hz := #PumpPcFrequencyRequest_Hz,
     PCApplyRequest := #PumpPcFrequencyApplyRequest,
     PCRunRequest := #PumpPcStartRequest,

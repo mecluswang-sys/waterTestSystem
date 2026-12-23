@@ -1,0 +1,14 @@
+FUNCTION "FC_WTS_MeasureWindowElapsed" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      StartMs : UDInt;
+      NowMs : UDInt;
+      DurationMs : UDInt;
+   END_VAR
+BEGIN
+   #FC_WTS_MeasureWindowElapsed := FALSE;
+   IF #NowMs >= #StartMs THEN
+      #FC_WTS_MeasureWindowElapsed := (#NowMs - #StartMs) >= #DurationMs;
+   END_IF;
+END_FUNCTION

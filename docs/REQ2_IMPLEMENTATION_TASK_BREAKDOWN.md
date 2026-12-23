@@ -1,5 +1,7 @@
 # REQ2 实施任务向下拆分（可执行版）
 
+> 历史任务拆分，文件级任务引用旧 Terminal/Station 和已归档界面，不代表当前开发计划。当前产品范围请先读 [CURRENT_PRODUCT_REQUIREMENTS.md](CURRENT_PRODUCT_REQUIREMENTS.md)，实施任务须按该基线重新拆解。
+
 ## 1. 目标与范围
 
 基于 `REQ2_REQUIREMENTS_SPEC_V1.0.md`，将需求拆解为可编码、可联调、可验收的任务包。

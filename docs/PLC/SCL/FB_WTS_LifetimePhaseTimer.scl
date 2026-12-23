@@ -1,0 +1,28 @@
+FUNCTION_BLOCK "FB_WTS_LifetimePhaseTimer"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Enter : Bool;
+      StateMatched : Bool;
+      NowMs : UDInt;
+      DurationMs : UDInt;
+   END_VAR
+   VAR_OUTPUT
+      Done : Bool;
+   END_VAR
+   VAR
+      Started : Bool;
+      StartMs : UDInt;
+   END_VAR
+BEGIN
+   #Done := FALSE;
+   IF #Enter THEN #Started := FALSE; END_IF;
+   IF NOT #StateMatched THEN
+      #Started := FALSE;
+   ELSIF NOT #Started THEN
+      #Started := TRUE;
+      #StartMs := #NowMs;
+   ELSE
+      #Done := "FC_WTS_MeasureWindowElapsed"(StartMs := #StartMs, NowMs := #NowMs, DurationMs := #DurationMs);
+   END_IF;
+END_FUNCTION_BLOCK

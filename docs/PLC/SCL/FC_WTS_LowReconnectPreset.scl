@@ -1,0 +1,35 @@
+FUNCTION "FC_WTS_LowReconnectPreset" : Int
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      TargetPressure : Real;
+      MinHz : Real;
+      MaxHz : Real;
+   END_VAR
+   VAR_TEMP
+      SmallPump : Bool;
+      MapOK : Bool;
+      Frequency : Real;
+      SignalSpan : Real;
+   END_VAR
+BEGIN
+   #SmallPump := "DB_WTS_LargePumpPCRequest".PumpIndex = 0;
+   #Frequency := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #TargetPressure, SmallPump := #SmallPump, Valid => #MapOK);
+   #FC_WTS_LowReconnectPreset := 0;
+   IF NOT #MapOK OR NOT ((#Frequency >= #MinHz) AND (#Frequency <= #MaxHz)) THEN
+      #FC_WTS_LowReconnectPreset := 2013;
+      RETURN;
+   END_IF;
+   #SignalSpan := #Frequency * 16.0 / 50.0;
+   IF "DB_WTS_Engineering".RegValve.PositionValid AND
+      (ABS("DB_WTS_Engineering".RegValve.Position_pct - 30.0) <= 3.0) AND
+      SEL(G := #SmallPump, IN0 := "DB_WTS_VFD_ManualAO".Data.LargeAppliedValid,
+         IN1 := "DB_WTS_VFD_ManualAO".Data.SmallAppliedValid) AND
+      NOT "DB_WTS_VFD_ManualAO".Data.WritePending AND
+      NOT "DB_WTS_VFD_ManualAO".Data.WriteFault AND
+      NOT "DB_WTS_VFD_ManualAO".Data.WriteBlocked AND
+      (ABS(SEL(G := #SmallPump, IN0 := "DB_WTS_VFD_ManualAO".Data.LargeApplied_mA,
+         IN1 := "DB_WTS_VFD_ManualAO".Data.SmallApplied_mA) - (4.0 + #SignalSpan)) <= #SignalSpan * 0.01) THEN
+      #FC_WTS_LowReconnectPreset := 1;
+   END_IF;
+END_FUNCTION

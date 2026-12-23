@@ -160,12 +160,30 @@ namespace WaterTest
         )
     )";
 
+        // PLC 原始桥接快照：PC 按 revision 追加，供测试阶段按时间回放全部仪表和阀状态。
+        QString createOverviewSnapshotTable = R"(
+        CREATE TABLE IF NOT EXISTS overview_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            revision INTEGER NOT NULL,
+            received_at_ms INTEGER NOT NULL,
+            run_id INTEGER NOT NULL DEFAULT 0,
+            auto_state INTEGER NOT NULL DEFAULT 0,
+            auto_substep INTEGER NOT NULL DEFAULT 0,
+            auto_result INTEGER NOT NULL DEFAULT 0,
+            snapshot BLOB NOT NULL,
+            UNIQUE(revision, received_at_ms),
+            CHECK(length(snapshot) = 512)
+        )
+    )";
+
         // 创建索引以提高查询性能
         QString createPressureIndex = "CREATE INDEX IF NOT EXISTS idx_pressure_timestamp ON pressure_history(timestamp)";
         QString createFlowIndex = "CREATE INDEX IF NOT EXISTS idx_flow_timestamp ON flow_history(timestamp)";
         QString createValveIndex = "CREATE INDEX IF NOT EXISTS idx_valve_timestamp ON valve_history(timestamp)";
         QString createPumpIndex = "CREATE INDEX IF NOT EXISTS idx_pump_timestamp ON pump_history(timestamp)";
         QString createAlarmIndex = "CREATE INDEX IF NOT EXISTS idx_alarm_timestamp ON alarm_history(timestamp)";
+        QString createOverviewTimeIndex = "CREATE INDEX IF NOT EXISTS idx_overview_received_at_ms ON overview_snapshots(received_at_ms)";
+        QString createOverviewRunIndex = "CREATE INDEX IF NOT EXISTS idx_overview_run ON overview_snapshots(run_id, received_at_ms)";
         // 执行所有SQL语句
         QStringList sqlStatements = {
             createPressureTable,
@@ -173,11 +191,14 @@ namespace WaterTest
             createValveTable,
             createPumpTable,
             createAlarmTable,
+            createOverviewSnapshotTable,
             createPressureIndex,
             createFlowIndex,
             createValveIndex,
             createPumpIndex,
-            createAlarmIndex};
+            createAlarmIndex,
+            createOverviewTimeIndex,
+            createOverviewRunIndex};
 
         for (const QString &sql : sqlStatements)
         {
@@ -428,6 +449,36 @@ namespace WaterTest
         return success;
     }
 
+    bool DatabaseManager::saveOverviewSnapshot(const QByteArray &snapshot, qint64 receivedAtMs,
+                                               quint32 revision, quint32 runId, int autoState,
+                                               int autoSubStep, int autoResult)
+    {
+        if (snapshot.size() != 512 || receivedAtMs <= 0 || (revision % 2u) != 0u)
+        {
+            m_lastError = "PLC 快照无效：长度、接收时间或序号不合法";
+            return false;
+        }
+        QSqlQuery query(m_database);
+        query.prepare(R"(
+            INSERT OR IGNORE INTO overview_snapshots
+            (revision, received_at_ms, run_id, auto_state, auto_substep, auto_result, snapshot)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        )");
+        query.addBindValue(static_cast<quint32>(revision));
+        query.addBindValue(receivedAtMs);
+        query.addBindValue(static_cast<quint32>(runId));
+        query.addBindValue(autoState);
+        query.addBindValue(autoSubStep);
+        query.addBindValue(autoResult);
+        query.addBindValue(snapshot);
+        if (!query.exec())
+        {
+            m_lastError = "保存 PLC 原始快照失败: " + query.lastError().text().toStdString();
+            return false;
+        }
+        return true;
+    }
+
     std::vector<PressureSensor> DatabaseManager::queryPressureHistory(
         uint16_t sensorId,
         int64_t startTime,
@@ -618,9 +669,13 @@ namespace WaterTest
         if (query.next())
             stats.testStageRecords = query.value(0).toLongLong();
 
+        query.exec("SELECT COUNT(*) FROM overview_snapshots");
+        if (query.next())
+            stats.overviewSnapshotRecords = query.value(0).toLongLong();
+
         stats.totalRecords = stats.pressureRecords + stats.flowRecords +
                              stats.valveRecords + stats.pumpRecords + stats.alarmRecords +
-                             stats.testRunRecords + stats.testStageRecords;
+                             stats.testRunRecords + stats.testStageRecords + stats.overviewSnapshotRecords;
 
         // 获取数据库文件大小
         QFileInfo fileInfo(QString::fromStdString(m_dbPath));
@@ -668,6 +723,18 @@ namespace WaterTest
 
         if (success)
         {
+            QSqlQuery query(m_database);
+            query.prepare("DELETE FROM overview_snapshots WHERE received_at_ms < ?");
+            query.addBindValue(static_cast<qint64>(cutoffTimestamp * 1000));
+            if (!query.exec())
+            {
+                m_lastError = "清理 PLC 原始快照失败: " + query.lastError().text().toStdString();
+                success = false;
+            }
+        }
+
+        if (success)
+        {
             // 优化数据库（回收空间）
             executeSql("VACUUM");
             m_database.commit();
@@ -684,6 +751,47 @@ namespace WaterTest
     std::string DatabaseManager::getLastError() const
     {
         return m_lastError;
+    }
+
+    std::vector<OverviewSnapshotRecord> DatabaseManager::queryOverviewSnapshots(
+        quint32 runId, qint64 startTimeMs, qint64 endTimeMs)
+    {
+        std::vector<OverviewSnapshotRecord> records;
+        if (startTimeMs < 0 || endTimeMs < startTimeMs)
+        {
+            m_lastError = "查询 PLC 原始快照的时间范围无效";
+            return records;
+        }
+        QSqlQuery query(m_database);
+        query.prepare(R"(
+            SELECT received_at_ms, revision, run_id, auto_state, auto_substep, auto_result, snapshot
+            FROM overview_snapshots
+            WHERE received_at_ms BETWEEN ? AND ?
+              AND (? = 0 OR run_id = ?)
+            ORDER BY received_at_ms, id
+        )");
+        query.addBindValue(startTimeMs);
+        query.addBindValue(endTimeMs);
+        query.addBindValue(runId);
+        query.addBindValue(runId);
+        if (!query.exec())
+        {
+            m_lastError = "查询 PLC 原始快照失败: " + query.lastError().text().toStdString();
+            return records;
+        }
+        while (query.next())
+        {
+            OverviewSnapshotRecord record;
+            record.receivedAtMs = query.value(0).toLongLong();
+            record.revision = static_cast<quint32>(query.value(1).toUInt());
+            record.runId = static_cast<quint32>(query.value(2).toUInt());
+            record.autoState = query.value(3).toInt();
+            record.autoSubStep = query.value(4).toInt();
+            record.autoResult = query.value(5).toInt();
+            record.snapshot = query.value(6).toByteArray();
+            records.push_back(std::move(record));
+        }
+        return records;
     }
 
 } // namespace WaterTest

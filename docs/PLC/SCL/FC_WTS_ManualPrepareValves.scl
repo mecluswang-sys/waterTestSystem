@@ -1,0 +1,63 @@
+FUNCTION "FC_WTS_PrepareBranchValves" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Inlet : Int;
+      Feedback : "UDT_WTS_SR40_ValveFeedback";
+      ValveControl : "UDT_WTS_SR40_ValveControl";
+   END_VAR
+   VAR_IN_OUT
+      ValveRequest : Array[6..15] of USInt;
+   END_VAR
+   VAR_TEMP
+      Index : Int;
+      LastValve : Int;
+   END_VAR
+BEGIN
+   #FC_WTS_PrepareBranchValves := TRUE;
+   #LastValve := SEL(G := #Inlet = 12, IN0 := #Inlet + 2, IN1 := INT#15);
+   FOR #Index := #Inlet TO #LastValve DO
+      IF #Feedback.ValveState[#Index] <> USINT#3 THEN
+         #FC_WTS_PrepareBranchValves := FALSE;
+         #ValveRequest[#Index] := USINT#1;
+      ELSIF #ValveControl.Busy[#Index] THEN
+         #FC_WTS_PrepareBranchValves := FALSE;
+      END_IF;
+   END_FOR;
+END_FUNCTION
+
+FUNCTION "FC_WTS_ManualPrepareValves" : Bool
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Inlet : Int;
+      Feedback : "UDT_WTS_SR40_ValveFeedback";
+      ValveControl : "UDT_WTS_SR40_ValveControl";
+   END_VAR
+   VAR_IN_OUT
+      ValveRequest : Array[6..15] of USInt;
+   END_VAR
+   VAR_TEMP
+      Index : Int;
+      Isolated : Bool;
+   END_VAR
+BEGIN
+   #FC_WTS_ManualPrepareValves := FALSE;
+   #Isolated := TRUE;
+   FOR #Index := 6 TO 12 BY 3 DO
+      IF #Index <> #Inlet THEN
+         IF NOT #Feedback.ValveDataValid[#Index] OR (#ValveControl.FaultCode[#Index] <> USINT#0) THEN
+            #Isolated := FALSE;
+         ELSIF #Feedback.ValveState[#Index] <> USINT#2 THEN
+            #Isolated := FALSE;
+            #ValveRequest[#Index] := USINT#2;
+         ELSIF #ValveControl.Busy[#Index] THEN
+            #Isolated := FALSE;
+         END_IF;
+      END_IF;
+   END_FOR;
+   IF NOT #Isolated THEN RETURN; END_IF;
+
+   #FC_WTS_ManualPrepareValves := "FC_WTS_PrepareBranchValves"(Inlet := #Inlet, Feedback := #Feedback,
+      ValveControl := #ValveControl, ValveRequest := #ValveRequest);
+END_FUNCTION

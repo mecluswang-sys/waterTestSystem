@@ -1,0 +1,279 @@
+﻿TYPE "UDT_WTS_RegValveAnalogIO"
+// -----------------------------------------------------------------------------
+// UDT_WTS_RegValveAnalogIO
+// -----------------------------------------------------------------------------
+// 用途：
+//   调节阀模拟量 I/O 数据结构，覆盖 7 路 AO 与 7 路 AI，用于阀门开度给定、
+//   原始码值换算、有效性判断，以及本地/SR40 两段的更新许可汇总。
+//
+// 通道分配：
+//   - AO[0..3] : 1212C 本地输出。
+//   - AO[4..6] : SR40 PROFINET 输出。
+//   - AI[0..6] : 7 台调节阀位置反馈。
+//   - ValveGroup[0..6] : 阀门分组（0=本地，1..3 对应 SR40 分组）。
+//
+// 关键成员：
+//   - AOEnable              : AO 总使能。
+//   - AO_Command_mA[0..6]   : AO 电流给定（4.0..20.0 mA）。
+//   - AO_RawAt4mA/20mA      : AO 原始码值端点（用于 mA→raw 线性换算）。
+//   - AO_RawOut[0..6]       : 换算后的原始输出码值。
+//   - AO_Valid[0..6]        : 单路 AO 给定是否有效。
+//   - AO_AllUpdatePermit    : 全部 7 路 AO 均有效。
+//   - Local_AO_UpdatePermit : 本地 4 路（0..3）均有效。
+//   - SR40_AO_UpdatePermit  : SR40 3 路（4..6）均有效。
+//   - AI_RawIn[0..6]        : AI 原始输入码值。
+//   - AI_RawAt4mA/20mA      : AI 原始码值端点（用于 raw→mA/% 线性换算）。
+//   - AI_Current_mA[0..6]   : 换算后的电流（mA）。
+//   - AI_Position_pct[0..6] : 换算后的位置百分比（%）。
+//   - AI_Valid[0..6]        : 单路 AI 是否有效。
+//   - SR40_AO_Available     : SR40 AO 是否可用。
+//   - AO_UsePercent[0..6]   : TRUE 时以 AO_Command_pct 作为给定，否则用 AO_Command_mA。
+//   - AO_Command_pct[0..6]  : AO 百分比给定（0..100%）。
+// -----------------------------------------------------------------------------
+VERSION : 0.1
+   STRUCT
+      AOEnable          : BOOL;                     // AO 总使能
+      ValveGroup        : ARRAY[0..6] OF USINT;     // 阀门分组
+      AO_Command_mA     : ARRAY[0..6] OF REAL;      // AO 电流给定（mA）
+      AO_RawAt4mA       : ARRAY[0..6] OF INT;       // AO 4mA 原始码值
+      AO_RawAt20mA      : ARRAY[0..6] OF INT;       // AO 20mA 原始码值
+      AO_RawOut         : ARRAY[0..6] OF INT;       // AO 原始输出码值
+      AO_Valid          : ARRAY[0..6] OF BOOL;      // AO 单路有效
+      AO_AllUpdatePermit : BOOL;                    // 全部 AO 有效
+      Local_AO_UpdatePermit : BOOL;                 // 本地 AO 有效
+      SR40_AO_UpdatePermit : BOOL;                  // SR40 AO 有效
+      AI_RawIn          : ARRAY[0..6] OF INT;       // AI 原始输入码值
+      AI_RawAt4mA       : ARRAY[0..6] OF INT;       // AI 4mA 原始码值
+      AI_RawAt20mA      : ARRAY[0..6] OF INT;       // AI 20mA 原始码值
+      AI_Current_mA     : ARRAY[0..6] OF REAL;      // AI 电流（mA）
+      AI_Position_pct   : ARRAY[0..6] OF REAL;      // AI 位置（%）
+      AI_Valid          : ARRAY[0..6] OF BOOL;      // AI 单路有效
+      SR40_AO_Available : BOOL;                     // SR40 AO 可用
+      AO_UsePercent    : ARRAY[0..6] OF BOOL;       // 使用百分比给定
+      AO_Command_pct   : ARRAY[0..6] OF REAL;       // AO 百分比给定
+   END_STRUCT;
+END_TYPE
+
+DATA_BLOCK "DB_WTS_RegValveAnalogIO"
+// -----------------------------------------------------------------------------
+// DB_WTS_RegValveAnalogIO
+// -----------------------------------------------------------------------------
+// 用途：
+//   调节阀模拟量 I/O 的全局数据实例。
+//
+// 初始值说明：
+//   - AOEnable / SR40_AO_Available 默认 FALSE。
+//   - ValveGroup：0 号单独一组，1..6 号按 1/1/2/2/3/3 分组。
+//   - AO_Command_mA 默认 4.0 mA（最小电流）。
+//   - 本地 AO（0..3）RawAt4mA 默认 0；SR40 AO（4..6）RawAt4mA 默认 5530。
+//   - 全部 AO RawAt20mA 默认 27648（西门子标准 20mA 码值）。
+//   - AI RawAt4mA 默认 0，RawAt20mA 默认 27648（可按现场实测标定覆盖）。
+//
+// 注意：
+//   - 该 DB 为非优化访问（S7_Optimized_Access := 'FALSE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_RegValveAnalogIO";            // 模拟量 I/O 数据
+   END_VAR
+BEGIN
+   Data.AOEnable := FALSE;
+   Data.SR40_AO_Available := FALSE;
+
+   // 阀门分组：0 号单独一组，1..6 号按 1/1/2/2/3/3 分组
+   Data.ValveGroup[0] := 0;
+   Data.ValveGroup[1] := 1;
+   Data.ValveGroup[2] := 1;
+   Data.ValveGroup[3] := 2;
+   Data.ValveGroup[4] := 2;
+   Data.ValveGroup[5] := 3;
+   Data.ValveGroup[6] := 3;
+
+   // AO 给定默认 4.0 mA（最小电流）
+   Data.AO_Command_mA[0] := 4.0;
+   Data.AO_Command_mA[1] := 4.0;
+   Data.AO_Command_mA[2] := 4.0;
+   Data.AO_Command_mA[3] := 4.0;
+   Data.AO_Command_mA[4] := 4.0;
+   Data.AO_Command_mA[5] := 4.0;
+   Data.AO_Command_mA[6] := 4.0;
+   Data.AO_Command_pct[0] := 30.0;
+   Data.AO_Command_pct[1] := 100.0;
+   Data.AO_Command_pct[2] := 100.0;
+   Data.AO_Command_pct[3] := 100.0;
+   Data.AO_Command_pct[4] := 100.0;
+   Data.AO_Command_pct[5] := 100.0;
+   Data.AO_Command_pct[6] := 100.0;
+   Data.AO_UsePercent[0] := TRUE;
+   Data.AO_UsePercent[1] := TRUE;
+   Data.AO_UsePercent[2] := TRUE;
+   Data.AO_UsePercent[3] := TRUE;
+   Data.AO_UsePercent[4] := TRUE;
+   Data.AO_UsePercent[5] := TRUE;
+   Data.AO_UsePercent[6] := TRUE;
+   Data.AO_AllUpdatePermit := FALSE;
+   Data.Local_AO_UpdatePermit := FALSE;
+   Data.SR40_AO_UpdatePermit := FALSE;
+
+   // AO 原始码值端点：本地 4mA=0，SR40 4mA=5530；20mA 均为 27648
+   Data.AO_RawAt4mA[0] := 0;
+   Data.AO_RawAt4mA[1] := 0;
+   Data.AO_RawAt4mA[2] := 0;
+   Data.AO_RawAt4mA[3] := 0;
+   Data.AO_RawAt4mA[4] := 5530;
+   Data.AO_RawAt4mA[5] := 5530;
+   Data.AO_RawAt4mA[6] := 5530;
+   Data.AO_RawAt20mA[0] := 27648;
+   Data.AO_RawAt20mA[1] := 27648;
+   Data.AO_RawAt20mA[2] := 27648;
+   Data.AO_RawAt20mA[3] := 27648;
+   Data.AO_RawAt20mA[4] := 27648;
+   Data.AO_RawAt20mA[5] := 27648;
+   Data.AO_RawAt20mA[6] := 27648;
+
+   // AI uses the measured valve-position endpoints; AO keeps its own raw-current endpoints.
+   // Channel 0 measured calibration: 4 mA = -45, 8 mA = 6893;
+   // extrapolated 20 mA endpoint = -45 + (6893 - -45) * 4 = 27707.
+   // 说明：以上为通道 0 实测标定示例，下方默认仍按 0/27648 初始化，现场可按实测覆盖。
+   Data.AI_RawAt4mA[0] := 0;
+   Data.AI_RawAt4mA[1] := 0;
+   Data.AI_RawAt4mA[2] := 0;
+   Data.AI_RawAt4mA[3] := 0;
+   Data.AI_RawAt4mA[4] := 0;
+   Data.AI_RawAt4mA[5] := 0;
+   Data.AI_RawAt4mA[6] := 0;
+   Data.AI_RawAt20mA[0] := 27648;
+   Data.AI_RawAt20mA[1] := 27648;
+   Data.AI_RawAt20mA[2] := 27648;
+   Data.AI_RawAt20mA[3] := 27648;
+   Data.AI_RawAt20mA[4] := 27648;
+   Data.AI_RawAt20mA[5] := 27648;
+   Data.AI_RawAt20mA[6] := 27648;
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_RegValveAnalogIO"
+// -----------------------------------------------------------------------------
+// FB_WTS_RegValveAnalogIO
+// -----------------------------------------------------------------------------
+// 功能：
+//   调节阀模拟量 I/O 处理：
+//   1) 将 AO 给定（mA 或 %）按端点线性换算为原始输出码值；
+//   2) 汇总本地 4 路（0..3）与 SR40 3 路（4..6）的更新许可；
+//   3) 将 AI 原始输入按端点换算为电流（mA）与位置百分比（%），并判断有效性。
+//
+// 输入/输出：
+//   - IOData : UDT_WTS_RegValveAnalogIO 实例（读给定/端点，写换算结果）。
+//
+// 输出：
+//   - AO_RawOut[0..6]       : AO 原始输出码值。
+//   - AO_UpdatePermit       : 全部 7 路 AO 均有效。
+//   - Local_AO_UpdatePermit : 本地 4 路（0..3）均有效。
+//   - SR40_AO_UpdatePermit  : SR40 3 路（4..6）均有效。
+//   - AO_Valid[0..6]        : 单路 AO 有效。
+//   - AI_Current_mA[0..6]   : AI 电流（mA）。
+//   - AI_Position_pct[0..6] : AI 位置（%）。
+//   - AI_Valid[0..6]        : 单路 AI 有效。
+//
+// 处理逻辑：
+//   AO 段（0..6）：
+//     - 计算端点跨度 RawSpan = RawAt20mA - RawAt4mA；
+//     - 默认以 AO_Command_mA 为给定，校验 4.0..20.0 mA；
+//     - 若 AO_UsePercent = TRUE，则改以 AO_Command_pct 校验 0..100%，
+//       并换算为 mA：mA = 4.0 + pct * 0.16；
+//     - 有效时 raw = RawAt4mA + (mA - 4.0) * RawSpan / 16.0；
+//     - 无效时保持上次 AO_RawOut（不更新）。
+//   许可汇总：
+//     - Local_AO_UpdatePermit = AO_Valid[0..3] 全部为 TRUE；
+//     - SR40_AO_UpdatePermit  = AO_Valid[4..6] 全部为 TRUE；
+//     - AO_UpdatePermit       = 两者同时为 TRUE。
+//   AI 段（0..6）：
+//     - RawSpan = AI_RawAt20mA - AI_RawAt4mA；
+//     - RawValue = AI_RawIn - AI_RawAt4mA；
+//     - 有效条件：RawSpan > 0 且 0 <= RawValue <= RawSpan；
+//     - 有效时：mA = 4.0 + RawValue * 16.0 / RawSpan，
+//               pct = RawValue * 100.0 / RawSpan；
+//     - 无效时 mA/pct 置 0.0。
+//
+// 注意：
+//   - AO[0..3] 映射到 1212C 本地输出；AO[4..6] 映射到 SR40 PROFINET 输出。
+//   - AI[0..6] 提供全部 7 台调节阀的位置反馈。
+//   - 本 FB 为优化访问（S7_Optimized_Access := 'TRUE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_IN_OUT
+      IOData : "UDT_WTS_RegValveAnalogIO";          // 模拟量 I/O 数据
+   END_VAR
+   VAR_OUTPUT
+      AO_RawOut       : ARRAY[0..6] OF INT;         // AO 原始输出码值
+      AO_UpdatePermit : BOOL;                       // 全部 AO 有效
+      Local_AO_UpdatePermit : BOOL;                 // 本地 AO 有效
+      SR40_AO_UpdatePermit : BOOL;                  // SR40 AO 有效
+      AO_Valid        : ARRAY[0..6] OF BOOL;        // AO 单路有效
+      AI_Current_mA   : ARRAY[0..6] OF REAL;        // AI 电流（mA）
+      AI_Position_pct : ARRAY[0..6] OF REAL;        // AI 位置（%）
+      AI_Valid        : ARRAY[0..6] OF BOOL;        // AI 单路有效
+   END_VAR
+   VAR_TEMP
+      Index       : INT;                            // 通道循环索引
+      RawSpan     : REAL;                           // 原始码值跨度
+      RawValue    : REAL;                           // 原始码值偏移
+      Command_mA  : REAL;                           // 当前通道 mA 给定
+   END_VAR
+BEGIN
+   // AO 段：给定 -> 原始码值
+   FOR #Index := 0 TO 6 DO
+      #RawSpan := INT_TO_REAL(IOData.AO_RawAt20mA[#Index]) - INT_TO_REAL(IOData.AO_RawAt4mA[#Index]);
+      #Command_mA := IOData.AO_Command_mA[#Index];
+      // 默认按 mA 校验 4.0..20.0
+      #AO_Valid[#Index] := (#RawSpan > 0.0) AND (#Command_mA >= 4.0) AND (#Command_mA <= 20.0);
+      // 百分比给定优先：校验 0..100%，并换算为 mA
+      IF IOData.AO_UsePercent[#Index] THEN
+         #AO_Valid[#Index] := (#RawSpan > 0.0) AND (IOData.AO_Command_pct[#Index] >= 0.0) AND (IOData.AO_Command_pct[#Index] <= 100.0);
+         IF #AO_Valid[#Index] THEN
+            #Command_mA := 4.0 + IOData.AO_Command_pct[#Index] * 0.16;
+         END_IF;
+      END_IF;
+      // 有效时换算为原始码值；无效时保持上次 AO_RawOut
+      IF #AO_Valid[#Index] THEN
+         #RawValue := INT_TO_REAL(IOData.AO_RawAt4mA[#Index]) +
+                      ((#Command_mA - 4.0) * #RawSpan / 16.0);
+         IOData.AO_RawOut[#Index] := REAL_TO_INT(#RawValue);
+      END_IF;
+      #AO_RawOut[#Index] := IOData.AO_RawOut[#Index];
+      IOData.AO_Valid[#Index] := #AO_Valid[#Index];
+   END_FOR;
+
+   // 许可汇总：本地 0..3、SR40 4..6、全部 0..6
+   Local_AO_UpdatePermit := #AO_Valid[0] AND #AO_Valid[1] AND #AO_Valid[2] AND #AO_Valid[3];
+   SR40_AO_UpdatePermit := #AO_Valid[4] AND #AO_Valid[5] AND #AO_Valid[6];
+   AO_UpdatePermit := Local_AO_UpdatePermit AND SR40_AO_UpdatePermit;
+   IOData.Local_AO_UpdatePermit := Local_AO_UpdatePermit;
+   IOData.SR40_AO_UpdatePermit := SR40_AO_UpdatePermit;
+   IOData.AO_AllUpdatePermit := AO_UpdatePermit;
+
+   // AI 段：原始码值 -> 电流（mA）与位置（%）
+   FOR #Index := 0 TO 6 DO
+      #RawSpan := INT_TO_REAL(IOData.AI_RawAt20mA[#Index]) - INT_TO_REAL(IOData.AI_RawAt4mA[#Index]);
+      #RawValue := INT_TO_REAL(IOData.AI_RawIn[#Index]) - INT_TO_REAL(IOData.AI_RawAt4mA[#Index]);
+      // 有效条件：跨度 > 0 且偏移在 0..RawSpan 内
+      #AI_Valid[#Index] := (#RawSpan > 0.0) AND (#RawValue >= 0.0) AND (#RawValue <= #RawSpan);
+      #AI_Current_mA[#Index] := 0.0;
+      #AI_Position_pct[#Index] := 0.0;
+      IF #AI_Valid[#Index] THEN
+         #AI_Current_mA[#Index] := 4.0 + (#RawValue * 16.0 / #RawSpan);
+         #AI_Position_pct[#Index] := #RawValue * 100.0 / #RawSpan;
+      END_IF;
+
+      IOData.AI_Current_mA[#Index] := #AI_Current_mA[#Index];
+      IOData.AI_Position_pct[#Index] := #AI_Position_pct[#Index];
+      IOData.AI_Valid[#Index] := #AI_Valid[#Index];
+   END_FOR;
+
+END_FUNCTION_BLOCK
+
+// AO[0..3] maps to 1212C local outputs; AO[4..6] maps to SR40 PROFINET outputs.
+// AI[0..6] provides feedback for all seven regulating valves.
+// 中文说明：AO[0..3] 映射到 1212C 本地输出；AO[4..6] 映射到 SR40 PROFINET 输出；
+//           AI[0..6] 提供全部 7 台调节阀的位置反馈。

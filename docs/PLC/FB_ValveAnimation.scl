@@ -1,0 +1,52 @@
+﻿FUNCTION_BLOCK "FB_ValveAnimation"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Moving : Bool;   // 阀门动作状态
+   END_VAR
+
+   VAR_OUTPUT 
+      AnimStep : USInt;   // 动画帧编号
+   END_VAR
+
+   VAR 
+		AnimTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;   // 静态多重实例，每次调用更新一次
+		AnimTimerReset : Bool;   // 到时后拉低 TON 输入一个扫描周期，再开始下一周期
+   END_VAR
+
+
+BEGIN
+	
+	REGION Valve Animation
+	    
+		// TON 到时后通过 AnimTimerReset 复位一个扫描周期，避免在 IN 中直接引用 Q。
+	    
+	    #AnimTimer(
+				IN := #Moving AND NOT #AnimTimerReset,
+	               PT := T#100ms
+	    );
+	    
+	    // 阀门没有动作：停止动画，回到第0帧
+	    IF NOT #Moving THEN
+	        
+	        #AnimStep := 0;
+			#AnimTimerReset := FALSE;
+	        
+	        // 定时器到时：切换下一帧
+	    ELSIF #AnimTimer.Q THEN
+	        
+	        IF #AnimStep >= 7 THEN
+	            #AnimStep := 0;
+	        ELSE
+	            #AnimStep := #AnimStep + 1;
+	        END_IF;
+			#AnimTimerReset := TRUE;
+		ELSE
+			#AnimTimerReset := FALSE;
+	        
+	    END_IF;
+	    
+	END_REGION
+	
+END_FUNCTION_BLOCK
+

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$plc = Join-Path $PSScriptRoot '../docs/PLC'
+$plc = Join-Path $PSScriptRoot '../docs/PLC/SCL'
 $bridge = Get-Content -Raw (Join-Path $plc 'WTS_PC_Overview_TIA20.scl')
 $ob1 = Get-Content -Raw (Join-Path $plc 'OB1调用代码.txt')
 function Slice($source, $start, $end) {
@@ -18,7 +18,7 @@ function Convert-Branch($source) {
     $source = $source -replace '(?s)\bELSIF\s+(.*?)\s+THEN','} elseif ($1) {' -replace '(?s)\bIF\s+(.*?)\s+THEN','if ($1) {' -replace '\bELSE\b','} else {' -replace 'END_IF;','}'
     [scriptblock]::Create($source)
 }
-$observe = Convert-Branch (Slice $bridge 'IF #Sequence <> #BlockedSequence' 'IF #PermitChanged THEN')
+$observe = Convert-Branch (Slice $bridge 'IF #Sequence <> #BlockedSequence' 'IF #ControlModeChanged THEN')
 $pendingBranch = Slice $bridge 'ELSIF #Pending THEN' 'ELSIF #Sequence <> #LastRequest THEN'
 $dispatch = Convert-Branch $pendingBranch.Substring('ELSIF #Pending THEN'.Length)
 $intake = Slice $bridge 'IF (#Operation = BYTE#1) AND (#Value = 0.0) THEN' 'ELSIF ((#Operation = BYTE#1) AND ((#Value = 1.0)'
@@ -27,7 +27,9 @@ $buffer = @(0) * 512
 $buffer[386] = 1
 $ball = @{ Command=@(0)*16; MoveTimeout=@(1000)*16; FaultCode=@(0)*16 }
 $feedback = @{ SR40Ready=$true; ValveDataValid=@($true)*16 }
-$pcPermit = @($true)*4
+$manualControlAllowed = $true
+$previousManualControlAllowed = $true
+$controlModeChanged = $false
 $operation = 1
 $value = 1
 foreach ($zone in 25,50) {
@@ -38,7 +40,6 @@ foreach ($zone in 25,50) {
         $dn25StoppedValve = if ($zone -eq 25) { $valve } else { 0 }
         $dn50StoppedValve = if ($zone -eq 50) { $valve } else { 0 }
         $buffer[387] = $valve
-        $pendingGroup = 1
         $pendingValve = $valve
         $pendingTarget = 1
         $blockedSequence = 0

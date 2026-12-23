@@ -1,0 +1,1061 @@
+﻿// ============================================================================
+// 文件说明：
+//   本文件实现 WTS 三线（DN25 / DN50 / DN100）自动测试主状态机。
+//   核心设计原则：
+//     1) 启动时整体锁存"配方快照"（Recipe），运行期间只读 Recipe，不读 Candidate，
+//        避免运行中被上位机改写配方导致工艺漂移。
+//     2) 状态机只读适配层提供的"本扫描现场反馈"（Field），不直接访问硬件地址，
+//        便于仿真、单元测试与 IO 映射解耦。
+//     3) 状态机只输出"请求"（Request）给执行适配层，实际设备写入由 OB1 仲裁段统一完成，
+//        保证多分支/多状态机对同一设备的写操作有唯一仲裁点。
+//     4) State/SubStep 合并为 Key = 100*State + SubStep，用 CASE 分派，
+//        便于在线监控与故障定位（FirstFault/FailedStep 记录 Key）。
+// ============================================================================
+
+
+// ----------------------------------------------------------------------------
+// 配方快照结构：一次运行所需的全部产品目标、边界与测量方法。
+// 在 Key=10 的 Start 上升沿整体锁存到 #Recipe，之后运行期只读 #Recipe。
+// ----------------------------------------------------------------------------
+TYPE "WTS_BranchRunRecipe"
+VERSION : 0.1
+   STRUCT
+      HighPressureTarget : Real;      // 高压段目标压力（kgf/cm²）
+      LowPressureTarget : Real;       // 低压段目标压力（kgf/cm²）
+      TargetVersion : UDInt;          // 配方版本号；为 0 视为无效配方（启动阻断 1001）
+      MinPressure : Array[1..3] of Real; // 各段压力下限（1=高压,2=低压,3=保压）
+      MaxPressure : Array[1..3] of Real; // 各段压力上限
+      MinHz : Real;                   // 泵频率下限（Hz），用于泵映射合法性校验
+      MaxHz : Real;                   // 泵频率上限（Hz），<=50.0 才合法
+      PurgeDuration : Time;           // 吹扫持续时间
+      StepTimeout : Time;             // 单步总超时（Deadline），运行期统一检查
+      BuildTimeout : Time;            // 建压超时（Key=220/720/310/810 使用）
+      Measure : "WTS_MRecipe";        // 测量方法配方（传给 FB_WTS_BranchMeasure）
+      Product : String[40];           // 产品名（DN100 启动必填）
+      OperatorID : String[40];        // 操作员 ID（DN100 启动必填）
+      PathVersion : UDInt;            // 路径版本（DN100 启动必须非 0）
+   END_STRUCT;
+END_TYPE
+
+
+// ----------------------------------------------------------------------------
+// 本扫描现场反馈结构：由适配层每扫描刷新，状态机只读。
+// 命名以"许可/确认/完成"语义为主，避免状态机直接解释硬件。
+// ----------------------------------------------------------------------------
+TYPE "WTS_BranchScanFeedback"
+VERSION : 0.1
+   STRUCT
+      SafetyOK : Bool;                // 安全链正常（急停/安全门等）
+      DevicesOK : Bool;               // 设备就绪（泵/阀/传感器自检）
+      Exclusive : Bool;               // 本分支获得独占权（多分支互斥）
+      PumpRunning : Bool;             // 泵运行反馈
+      RunToken : UDInt;               // 本次运行令牌；启动时非 0 且 != 当前 RunID
+      StartPressureOK : Bool;         // 启动初始压力正常（Key=20 初始化判据）
+      HeaderOpenPermit : Bool;        // 总管阀允许打开（Key=110）
+      RegulatorPermit : Bool;         // 调压阀允许预置（Key=120）
+      RegulatorsInPosition : Bool;    // 调压阀到位（Key=120/140）
+      AdmitPressureOK : Bool;         // 进气压力正常
+      PathVerified : Bool;            // 路径校验通过（关键工艺判据）
+      SetpointAccepted : Bool;        // 设定值被泵/调压器接受
+      StabilityWindowOK : Bool;       // 压力稳定窗口达标（Key=310/810 判据）
+      SwitchPermit : Bool;            // 切换许可
+      LowReconnectOK : Bool;          // 低压重连许可（Key=610）
+      ExitIsolationPermit : Bool;     // 退出隔离许可（Key=1310/1315/1340）
+      PurgePressureOK : Bool;         // 吹扫压力正常（Key=1320/1325）
+      DrainReady : Bool;              // 排放就绪（Key=1320/1325/1330/1340）
+      AirPermit : Bool;               // 气源许可（Key=1320/1325/1330/1340）
+      AirCommand : Bool;              // 气源当前命令反馈（用于防误判）
+      FinalResidualVerified : Bool;   // 最终残余压力校验（Key=1340/1490/1720）
+      ExitMatrixComplete : Bool;      // 退出矩阵完成（Key=1520/1620/1720）
+      RequestRejected : Bool;         // 请求被拒绝（DN100 运行期故障 2002）
+      SelfTestOK : Bool;              // 自检通过（DN100 启动必填）
+      PurgePathVerified : Bool;       // 吹扫路径校验（DN100 Key=1330）
+      AirIsolated : Bool;             // 气源已隔离（DN100 Key=1330/1340）
+      ValveValid : Array[2..15] of Bool;   // 阀反馈有效（2..15 为阀号）
+      ValveState : Array[2..15] of USInt;  // 阀状态：1=未知,2=关,3=开
+      ValveBusy : Array[2..15] of Bool;    // 阀动作中（禁止重复下发）
+      ValveFault : Array[2..15] of USInt;  // 阀故障码（0=正常）
+   END_STRUCT;
+END_TYPE
+
+
+// ----------------------------------------------------------------------------
+// 状态机输出请求结构：由 OB1 仲裁段消费。
+// 语义为"意图"，不是"最终写入值"；仲裁段负责互斥与安全覆盖。
+// ----------------------------------------------------------------------------
+TYPE "WTS_BranchRequest"
+VERSION : 0.1
+   STRUCT
+      Ball : Array[2..15] of USInt;   // 球阀请求：0=无,1=开,2=关
+      Coil : USInt;                   // 线圈请求：1=吸合,2=释放
+      Air : USInt;                    // 气源请求：1=供气,2=断气
+      T1Preset : Bool;                // 调压阀预置脉冲（Key=120/620）
+      WithdrawAir : Bool;             // 撤气标志（退出/故障路径强制）
+      Profile : Int;                  // 当前工艺段标识（DN100 用于泵曲线选择）
+      Pressure : Real;                // 压力设定（DN100 下发）
+      FrequencyHz : Real;             // 频率设定（DN100 下发）
+      PIDCorrect : Bool;              // PID 修正使能（DN100 Key=220/720/310/810）
+   END_STRUCT;
+END_TYPE
+
+
+// ----------------------------------------------------------------------------
+// 三条线的启动计数器（仅统计 Start 成功通过预检的次数）。
+// 饱和加 1，避免 UDInt 溢出回绕。
+// ----------------------------------------------------------------------------
+DATA_BLOCK "DB_WTS_DN25_TestCounter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      StartedCount : UDInt;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN50_TestCounter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      StartedCount : UDInt;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN100_TestCounter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR
+      StartedCount : UDInt;
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+
+// ============================================================================
+// 主状态机 FB_WTS_BranchAutoTest
+// ----------------------------------------------------------------------------
+// 状态划分（State = Key/100）：
+//   1x  启动准备（10 待机预检, 20 初始化）
+//   11x 总管建立（110 开总管阀, 120 调压阀预置, 130 分支阀配置, 140 路径确认）
+//   2xx 高压建压（210 泵映射, 220 建压, 310 稳定, 320 确认, 410/420 测量）
+//   4xx 高压段测量/寿命循环（430/433/434/435/436/450/460/465/470/480/490/495）
+//   5xx 高压泄漏隔离（510/515/516/518/520）
+//   6xx 低压重连（610/620）
+//   7xx 低压建压（710/720/810/820/910/920）
+//   10xx 低压测量（1010/1020）
+//   13xx 退出隔离（1310/1315/1320/1325/1330/1340）
+//   14xx 合格终态（1490）
+//   15xx 不合格退出（1510/1520/1590）
+//   16xx 中止退出（1610/1620/1690）
+//   17xx 故障退出（1710/1720/1790）
+//
+// 关键时序变量：
+//   EnteredMs  : 进入当前 Key 的时刻（Elapsed 基准）
+//   BuildMs    : 进入建压步骤的时刻（BuildTimeout 基准）
+//   AirMs      : 线圈释放确认后的时刻（Key=490 的 10s 延时基准）
+//   LastNow    : 上一扫描 NowMs，用于时钟回退检测（故障 2004）
+// ============================================================================
+FUNCTION_BLOCK "FB_WTS_BranchAutoTest"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Line : USInt;                        // 线号：25 / 50 / 100
+      NowMs : UDInt;                       // 当前毫秒时基（单调递增）
+   END_VAR
+   VAR_IN_OUT
+      Candidate : "WTS_BranchRunRecipe";   // 待启动配方（仅在 Key=10 读取）
+      Field : "WTS_BranchScanFeedback";    // 本扫描现场反馈（只读）
+      Sensor : Array[1..9] of "WTS_MSample"; // 传感器采样（传给测量 FB）
+      Boundary : "WTS_MBoundary";          // 边界条件（压力/流量等）
+   END_VAR
+   VAR_OUTPUT
+      State : Int;                         // 主状态 = Key/100
+      SubStep : Int := 10;                 // 子步 = Key%100，初始 10
+      WaitReason : Int;                    // 等待原因码（默认=Key，可被覆盖为 3000+阀号）
+      Elapsed : Time;                      // 当前 Key 已停留时间
+      Deadline : Time;                     // 当前 Key 的超时阈值（=Recipe.StepTimeout）
+      FirstFault : Int;                    // 首个故障码（启动阻断或运行故障）
+      StartBlockCode : Int;                // 启动阻断码（Key=10 计算）
+      RecipeReady : Bool;                  // 配方合法性（Key=10 计算）
+      FailedStep : Int;                    // 失败时所在的 Key
+      Result : Int;                        // 结果：0=待机,1=合格,2=不合格,3=中止,4=故障,5=进行中
+      SafeToRemove : Bool;                 // 可安全移除（当前恒 FALSE，由上位/仲裁置位）
+      RunID : UDInt;                       // 本次运行 ID（=Field.RunToken）
+      StartedAtMs : UDInt;                 // 启动时刻
+      EndedAtMs : UDInt;                   // 结束时刻（进入 14xx~17xx 时记录）
+      Recipe : "WTS_BranchRunRecipe";      // 锁存后的配方快照
+      Request : "WTS_BranchRequest";       // 本扫描输出请求
+      ProofPressureDrop : Real;
+      HighLeakPressureDrop : Real;
+      LowLeakPressureDrop : Real;
+   END_VAR
+   VAR
+      Meter : "FB_WTS_BranchMeasure";      // 测量子状态机
+      EmptyRequest : "WTS_BranchRequest";  // 零请求常量（用于复位 Request）
+      Initialized : Bool;                  // 首扫描标志（首扫描屏蔽边沿）
+      Start : Bool;                        // Start 请求（内部锁存）
+      Abort : Bool;                        // Abort 请求（内部锁存）
+      Confirm : Bool;                      // Confirm 请求（内部锁存）
+      LastStep : Int := -1;                // 上一扫描 Key（用于 Enter 判定）
+      LastNow : UDInt;                     // 上一扫描 NowMs（时钟回退检测）
+      EnteredMs : UDInt;                   // 进入当前 Key 的时刻
+      BuildMs : UDInt;                     // 进入建压步骤的时刻
+      AirMs : UDInt;                       // 线圈释放确认时刻（Key=490）
+      AirSeen : Bool;                      // Key=1330 中是否见过 AirCommand
+      Purge : "FB_WTS_ManualPurge";        // 吹扫子状态机
+      PurgeStep : Int;                     // 吹扫子步（默认 31，进入 1330 时推进）
+      OffRequested : Bool;                 // 线圈释放请求已发出（Key=1340）
+      HeaderRequested : Bool;              // 总管阀开请求已发出（Key=110）
+      CoilOffConfirmed : Bool;             // 线圈释放已确认（Key=490）
+      LifetimeRun : Bool;                  // 本次是否寿命循环运行
+      LifetimeEnergizedMs : UDInt;         // 寿命循环吸合时长
+      LifetimeCycleIntervalMs : UDInt;     // 寿命循环间隔时长
+      LifetimeFlowCheckEvery : UDInt;      // 每 N 次循环做一次流量检查（0=不检查）
+      LifetimeTargetOpenCount : UDInt;     // 寿命循环目标吸合次数
+      LifetimeFlowSequence : UDInt;        // 流量检查基准 Seq（Key=436）
+      LifetimePhase : "FB_WTS_LifetimePhaseTimer"; // 寿命相位定时器
+      ProofCyclePhase : "FB_WTS_LifetimePhaseTimer";
+      ProofCycleCount : USInt;
+      ProofFlowSequence : UDInt;
+      ExitTargetsRequested : Bool;         // 退出阀目标已下发（DN100 Key=1340）
+      SelectedHz : Real;                   // 当前段选定频率（泵映射输出）
+      SelectedPressure : Real;             // 当前段选定压力
+   END_VAR
+   VAR_TEMP
+      Key : Int;                           // 当前 Key = 100*State + SubStep
+      NextKey : Int;                       // 下一扫描 Key
+      Enter : Bool;                        // 本扫描是否刚进入当前 Key
+      StartEdge : Bool;                    // Start 上升沿
+      AbortEdge : Bool;                    // Abort 上升沿
+      ConfirmEdge : Bool;                  // Confirm 上升沿
+      Fault : Int;                         // 本扫描故障码（0=无）
+      Index : Int;                         // 循环索引
+      PrepareRequest : Array[6..15] of USInt; // 寿命运行分支阀准备请求
+      PrepareReady : Bool;                 // 分支阀准备完成
+      ProofClosePhase : Int;               // 证明关闭相位（1..4）
+      ProofCloseReady : Bool;              // 证明关闭目标就绪
+      LowPreset : Int;                     // 低压重连预置结果（1=成功,2013=映射失败）
+      LeakIsolationReady : Bool;           // 泄漏隔离就绪
+      LeakInletLost : Bool;                // 泄漏隔离时入口丢失（故障 2300+Inlet）
+      LeakCloseInlet : Bool;               // 需要关闭入口
+      LeakCloseIsolation : Bool;           // 需要关闭隔离阀
+      Inlet : Int;                         // 入口阀号（DN25=6, DN50=9, DN100=12）
+      Isolation : Int;                     // 隔离阀号（=Inlet+1）
+      PurgeIsolation : Int;                // 吹扫隔离阀号（DN100=14, 其他=Isolation）
+      Outlet : Int;                        // 出口阀号（=PurgeIsolation+1）
+      Opened : Array[2..15] of Bool;       // 阀已开（有效且非忙且状态=3）
+      Closed : Array[2..15] of Bool;       // 阀已关（有效且非忙且状态=2）
+      Sound : Array[2..15] of Bool;        // 阀反馈有效且无故障且状态合法
+      IsDN100 : Bool;                      // 是否 DN100 线
+      MeasureField : "WTS_MBoundary";      // 传给测量 FB 的边界（含入口/隔离关闭状态）
+      MeterReady : Bool;                   // 测量子状态机就绪
+      MeterInvalid : Bool;                 // 测量子状态机无效（触发 2100+ErrorCode）
+      MeterError : Int;                    // 测量故障码（2100+ErrorCode）
+      MeterProductFail : Bool;             // 测量产品不合格（转 1510）
+      MeterRecipeValid : Bool;             // 测量配方合法
+      MeasureDeadlineMs : UDInt;
+      LifetimeCount : UDInt;               // 寿命循环当前计数
+      CycleCoilOn : Bool;
+      OutletOK : Bool;                     // 出口阀非关状态（Key=1330 故障判据）
+      Active : Bool;                       // 是否处于自动活动阶段（Key>10 且 State<=13）
+      MapOK : Bool;                        // 泵映射是否有效
+   END_VAR
+BEGIN
+   // ------------------------------------------------------------------------
+   // 1) 阀号拓扑计算：按线号确定入口/隔离/吹扫隔离/出口阀号。
+   //    DN25: Inlet=6,  Isolation=7,  PurgeIsolation=7,  Outlet=8
+   //    DN50: Inlet=9,  Isolation=10, PurgeIsolation=10, Outlet=11
+   //    DN100:Inlet=12, Isolation=13, PurgeIsolation=14, Outlet=15
+   // ------------------------------------------------------------------------
+   #IsDN100 := #Line = USINT#100;
+   #Inlet := SEL(G := #Line = USINT#50, IN0 := INT#6, IN1 := INT#9); // 默认 DN25=6，DN50=9
+   IF #IsDN100 THEN #Inlet := 12; END_IF;
+   #Isolation := #Inlet + 1;
+   #PurgeIsolation := SEL(G := #IsDN100, IN0 := #Isolation, IN1 := INT#14);
+   #Outlet := #PurgeIsolation + 1;
+
+   // ------------------------------------------------------------------------
+   // 2) 每扫描先清空 Request，再由各步骤按需置位；避免上一扫描残留。
+   //    SafeToRemove 每扫描复位，由退出完成路径显式置位（当前未置位，保留接口）。
+   // ------------------------------------------------------------------------
+   #Request := #EmptyRequest;
+   #SafeToRemove := FALSE;
+
+   // ------------------------------------------------------------------------
+   // 3) 边沿检测：Start/Abort/Confirm 为内部锁存请求，检测到即清零（单次消费）。
+   //    首扫描 Initialized=FALSE 时屏蔽边沿，避免上电误触发。
+   // ------------------------------------------------------------------------
+   #StartEdge := #Start;
+   #AbortEdge := #Abort;
+   #ConfirmEdge := #Confirm;
+   IF #StartEdge THEN #Start := FALSE; END_IF;
+   IF #AbortEdge THEN #Abort := FALSE; END_IF;
+   IF #ConfirmEdge THEN #Confirm := FALSE; END_IF;
+   IF NOT #Initialized THEN
+      #StartEdge := FALSE;
+      #AbortEdge := FALSE;
+      #ConfirmEdge := FALSE;
+   END_IF;
+   #Initialized := TRUE;
+
+   // ------------------------------------------------------------------------
+   // 4) Key 合并与 Enter 判定：Key 变化即视为进入新步骤，记录 EnteredMs。
+   //    Elapsed 以 EnteredMs 为基准，Deadline 取 Recipe.StepTimeout。
+   // ------------------------------------------------------------------------
+   #Key := 100 * #State + #SubStep;
+   #NextKey := #Key;
+   #Enter := #Key <> #LastStep;
+   #LastStep := #Key;
+   IF #Enter THEN #EnteredMs := #NowMs; END_IF;
+
+   // ------------------------------------------------------------------------
+   // 5) 吹扫子状态机复位：非 1330 步骤时强制复位 Purge，避免跨步骤残留。
+   //    PurgeStep 默认 31（吹扫起始子步）。
+   // ------------------------------------------------------------------------
+   IF #Key <> 1330 THEN
+      #PurgeStep := 31;
+      #Purge(Step := 0, PathReady := FALSE, CoilOn := #Boundary.CoilOn, AirOn := #Field.AirCommand);
+   END_IF;
+
+   #Elapsed := DINT_TO_TIME(UDINT_TO_DINT(#NowMs - #EnteredMs));
+
+   #Deadline := #Recipe.StepTimeout;
+
+// 测量窗口预留时间
+CASE #Key OF
+
+    480:
+        // 耐压测试
+        #MeasureDeadlineMs :=
+            #Recipe.Measure.ProofMs
+            + #Recipe.Measure.SampleGapMs;
+
+        #Deadline :=
+            UDINT_TO_TIME(#MeasureDeadlineMs);
+
+    520:
+        // 高压内泄漏
+        #MeasureDeadlineMs :=
+            #Recipe.Measure.HighLeakMs
+            + #Recipe.Measure.SampleGapMs;
+
+        #Deadline :=
+            UDINT_TO_TIME(#MeasureDeadlineMs);
+
+    1020:
+        // 低压泄漏
+        #MeasureDeadlineMs :=
+            #Recipe.Measure.LowLeakMs
+            + #Recipe.Measure.SampleGapMs;
+
+        #Deadline :=
+            UDINT_TO_TIME(#MeasureDeadlineMs);
+
+END_CASE;
+
+   #WaitReason := #Key; // 默认等待原因=当前 Key，可被步骤内覆盖（如 3000+阀号）
+
+   // ------------------------------------------------------------------------
+   // 6) 活动阶段判定：Key>10 且 State<=13 视为"自动活动阶段"，
+   //    此阶段统一执行实时故障检查与总超时检查。
+   // ------------------------------------------------------------------------
+   #Active := (#Key > 10) AND (#State <= 13);
+   #Fault := 0;
+
+   // ------------------------------------------------------------------------
+   // 7) 阀反馈解析：仅对"本线参与"的阀（Index=5 总管阀，或 Index>=Inlet）解析。
+   //    Sound   : 反馈有效 && 无故障 && 状态在 1..3
+   //    Opened  : Sound && 非忙 && 状态=3
+   //    Closed  : Sound && 非忙 && 状态=2
+   //    非参与阀强制 FALSE，防止误判。
+   // ------------------------------------------------------------------------
+   FOR #Index := 2 TO #Outlet DO
+      IF (#Index = 5) OR (#Index >= #Inlet) THEN
+         #Sound[#Index] := #Field.ValveValid[#Index] AND (#Field.ValveFault[#Index] = 0) AND (#Field.ValveState[#Index] >= 1) AND (#Field.ValveState[#Index] <= 3);
+         #Opened[#Index] := #Sound[#Index] AND NOT #Field.ValveBusy[#Index] AND (#Field.ValveState[#Index] = 3);
+         #Closed[#Index] := #Sound[#Index] AND NOT #Field.ValveBusy[#Index] AND (#Field.ValveState[#Index] = 2);
+      ELSE
+         #Sound[#Index] := FALSE;
+         #Opened[#Index] := FALSE;
+         #Closed[#Index] := FALSE;
+      END_IF;
+   END_FOR;
+   // 出口阀"非关"判据：Sound 且状态 != 2（用于 Key=1330 出口未关检测）
+   #OutletOK := #Sound[#Outlet] AND (#Field.ValveState[#Outlet] <> 2);
+
+   // ------------------------------------------------------------------------
+   // 8) 测量边界补充：把入口/隔离阀关闭状态写入 MeasureField，
+   //    供测量 FB 判定泄漏隔离路径；Key 515/516/520 时 PathOK 由步骤语义决定。
+   // ------------------------------------------------------------------------
+   #MeasureField := #Boundary;
+   #MeasureField.LeakInletClosed := #Closed[#Inlet];
+   #MeasureField.LeakIsolationClosed := #Closed[#Isolation];
+   IF ((#Key >= 515) AND (#Key <= 520)) OR ((#Key >= 1015) AND (#Key <= 1020)) THEN
+      #MeasureField.PathOK := (#Key = 515) OR (#Key = 516) OR (#Key = 1015) OR (#Key = 1016) OR
+         (#MeasureField.LeakInletClosed AND #MeasureField.LeakIsolationClosed);
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 9) 测量子状态机调用：
+   //    Key=10 用 Candidate.Measure（预检配方合法性），
+   //    其余步骤用锁存后的 Recipe.Measure（运行期配方快照）。
+   // ------------------------------------------------------------------------
+   IF #Key = 10 THEN
+      #Meter(Line := #Line, State := #State, SubStep := #SubStep, Enter := #Enter, NowMs := #NowMs, RunID := #RunID, Sensor := #Sensor, Recipe := #Candidate.Measure, Field := #MeasureField);
+   ELSE
+      #Meter(Line := #Line, State := #State, SubStep := #SubStep, Enter := #Enter, NowMs := #NowMs, RunID := #RunID, Sensor := #Sensor, Recipe := #Recipe.Measure, Field := #MeasureField);
+   END_IF;
+   #MeterReady := #Meter.Ready;
+   #MeterInvalid := #Meter.Invalid;
+   #MeterError := 2100 + #Meter.ErrorCode;
+   #MeterProductFail := #Meter.ProductFail;
+   #MeterRecipeValid := #Meter.RecipeValid;
+
+   // ------------------------------------------------------------------------
+   // 10) 运行期实时故障检查（仅在 Active 阶段）：
+   //     优先级：安全 > 设备/独占/拒绝 > 泵 > 隔离阀关闭(DN25/50 Key13xx) >
+   //             出口非关(Key=1330) > 时钟回退 > 测量无效 > 阀无反馈(2200+Index)
+   //     故障一旦置位，下方统一跳转 1710（故障退出）。
+   // ------------------------------------------------------------------------
+   IF #Active THEN
+      IF NOT #Field.SafetyOK THEN #Fault := 2001;
+      ELSIF NOT #Field.DevicesOK OR NOT #Field.Exclusive OR (#IsDN100 AND #Field.RequestRejected) THEN #Fault := 2002;
+      ELSIF NOT #Field.PumpRunning THEN #Fault := 2003;
+      ELSIF NOT #IsDN100 AND (#Key >= 1320) AND (#Key <= 1330) AND NOT #Closed[#Isolation] THEN #Fault := 2007;
+      ELSIF (#Key = 1330) AND NOT #OutletOK THEN #Fault := SEL(G := #IsDN100, IN0 := INT#2008, IN1 := INT#2315);
+      ELSIF #NowMs < #LastNow THEN #Fault := 2004; // 时钟回退
+      ELSIF #MeterInvalid THEN #Fault := #MeterError;
+      END_IF;
+      // 阀反馈有效性检查：DN100 在 1315~1330 期间豁免 Inlet/Isolation（正在关闭中）
+      FOR #Index := 2 TO #Outlet DO
+         IF NOT ((#Index = 5) OR (#Index >= #Inlet)) THEN CONTINUE; END_IF;
+         IF #IsDN100 AND (#Key >= 1315) AND (#Key <= 1330) AND ((#Index = #Inlet) OR (#Index = #Isolation)) THEN CONTINUE; END_IF;
+         IF (#Fault = 0) AND NOT #Sound[#Index] THEN #Fault := 2200 + #Index; END_IF;
+      END_FOR;
+   END_IF;
+   #LastNow := #NowMs; // 更新时钟基准（必须在时钟回退检查之后）
+
+   // ------------------------------------------------------------------------
+   // 11) 运行期超时与工艺约束检查（仅在 Active 且无故障且无 Abort 时）：
+   //     - 总超时：Elapsed >= Deadline（DN100 Key=433/434 豁免，因寿命相位自计时）
+   //     - 建压超时：Key=310/810 时 NowMs-BuildMs >= BuildTimeout
+   //     - 总管阀必须已开（Key 120..1309）
+   //     - 运行期禁止 AirCommand（Key 120..1309）
+   // ------------------------------------------------------------------------
+   IF #Active AND (#Fault = 0) AND NOT #AbortEdge THEN
+      IF ((#Elapsed >= #Deadline) AND NOT (((#Key = 480) OR (#Key = 520) OR (#Key = 1020)) AND #MeterReady) AND
+             NOT (#IsDN100 AND (((#Key = 433) AND NOT #Boundary.CoilOn) OR ((#Key = 434) AND #Boundary.CoilOn)))) OR
+         (((#Key = 310) OR (#Key = 810)) AND ((#NowMs - #BuildMs) >= TIME_TO_UDINT(#Recipe.BuildTimeout))) THEN
+         IF ((#Key = 410) OR (#Key = 910)) AND NOT #LifetimeRun THEN #Fault := 2020; ELSE #Fault := 2010; END_IF;
+      END_IF;
+      IF (#Key >= 120) AND (#Key < 1310) THEN
+         IF NOT #Opened[5] THEN #Fault := 2205; END_IF; // 总管阀未开
+      END_IF;
+      IF #Opened[5] THEN #HeaderRequested := FALSE; END_IF; // 总管阀已开，清请求标志
+      IF (#Key >= 120) AND (#Key < 1310) AND #Field.AirCommand THEN #Fault := 2009; END_IF; // 运行期误供气
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 12) 全局跳转优先级：
+   //     故障 > 终态 Confirm > Abort > 产品不合格 > 正常步骤分派
+   // ------------------------------------------------------------------------
+   IF #Fault <> 0 THEN #NextKey := 1710;
+   ELSIF (#State = 17) AND #ConfirmEdge THEN
+      // 故障终态 Confirm：复位 RunID/故障记录，并下发撤气/释放请求
+      #NextKey := 10;
+      #RunID := UDINT#0;
+      #FailedStep := 0;
+      #FirstFault := 0;
+      #Result := 0;
+      #Request.WithdrawAir := TRUE;
+      #Request.Air := 2;
+      #Request.Coil := 2;
+   ELSIF #Active AND #AbortEdge THEN #NextKey := 1610;
+   ELSIF #Active AND #MeterProductFail THEN #NextKey := 1510;
+   ELSE
+      // --------------------------------------------------------------------
+      // 13) DN100 在 1315~1330 期间：对未关闭的 Inlet/Isolation 持续下发关闭请求，
+      //     保证退出隔离阶段阀动作不依赖上层重复触发。
+      // --------------------------------------------------------------------
+      IF #IsDN100 AND (#Key >= 1315) AND (#Key <= 1330) THEN
+         FOR #Index := #Inlet TO #Isolation DO
+            IF #Sound[#Index] AND NOT #Field.ValveBusy[#Index] AND NOT #Closed[#Index] THEN #Request.Ball[#Index] := 2; END_IF;
+         END_FOR;
+      END_IF;
+
+      // --------------------------------------------------------------------
+      // 14) 主步骤分派：CASE Key。
+      //     每个分支负责：判据检查、请求下发、NextKey 推进或 Fault 置位。
+      // --------------------------------------------------------------------
+      CASE #Key OF
+         10:
+         // 待机预检：计算 RecipeReady 与 StartBlockCode；
+         // 仅在 Start 上升沿且无 Abort 时锁存 Recipe 并进入 20。
+            #RecipeReady := #MeterRecipeValid AND (#Candidate.MinHz > 0.0) AND (#Candidate.MaxHz >= #Candidate.MinHz) AND (#Candidate.MaxHz <= 50.0);
+            IF #IsDN100 THEN
+               #RecipeReady := #RecipeReady AND (#Candidate.PathVersion <> 0) AND (#Candidate.Product <> '') AND (#Candidate.OperatorID <> '');
+            END_IF;
+            // 启动阻断码优先级：版本/高压/低压/超时/配方/安全/设备/泵/自检/令牌
+            IF (#Candidate.TargetVersion = 0) OR NOT ((#Candidate.HighPressureTarget >= #Candidate.MinPressure[1]) AND (#Candidate.HighPressureTarget <= #Candidate.MaxPressure[1]) AND (#Candidate.MinPressure[1] > 0.0)) THEN #StartBlockCode := 1001;
+            ELSIF NOT ((#Candidate.LowPressureTarget >= #Candidate.MinPressure[2]) AND (#Candidate.LowPressureTarget <= #Candidate.MaxPressure[2]) AND (#Candidate.MinPressure[2] > 0.0)) THEN #StartBlockCode := 1002;
+            ELSIF (#Candidate.StepTimeout <= T#0ms) OR (#Candidate.BuildTimeout <= T#0ms) THEN #StartBlockCode := 1004;
+            ELSIF NOT #RecipeReady THEN #StartBlockCode := 1005;
+            ELSIF NOT #Field.SafetyOK THEN #StartBlockCode := 2001;
+            ELSIF NOT (#Field.DevicesOK AND #Field.Exclusive) THEN #StartBlockCode := 2002;
+            ELSIF NOT #Field.PumpRunning THEN #StartBlockCode := 2003;
+            ELSIF (#IsDN100 AND NOT #Field.SelfTestOK) OR (#Field.RunToken = 0) OR (#Field.RunToken = #RunID) THEN #StartBlockCode := 1006;
+            ELSE #StartBlockCode := 0;
+            END_IF;
+            IF #StartEdge AND NOT #AbortEdge THEN
+               #FirstFault := #StartBlockCode;
+               IF #StartBlockCode = 0 THEN
+                  // 启动计数（饱和加 1）
+                  IF #IsDN100 THEN
+                     IF "DB_WTS_DN100_TestCounter".StartedCount < UDINT#4294967295 THEN
+                        "DB_WTS_DN100_TestCounter".StartedCount := "DB_WTS_DN100_TestCounter".StartedCount + UDINT#1;
+                     END_IF;
+                  ELSIF #Line = USINT#50 THEN
+                     IF "DB_WTS_DN50_TestCounter".StartedCount < UDINT#4294967295 THEN
+                        "DB_WTS_DN50_TestCounter".StartedCount := "DB_WTS_DN50_TestCounter".StartedCount + UDINT#1;
+                     END_IF;
+                  ELSIF "DB_WTS_DN25_TestCounter".StartedCount < UDINT#4294967295 THEN
+                     "DB_WTS_DN25_TestCounter".StartedCount := "DB_WTS_DN25_TestCounter".StartedCount + UDINT#1;
+                  END_IF;
+                  // 锁存配方快照：运行期只读 #Recipe
+                  #Recipe := #Candidate;
+                  // 寿命循环参数锁存（DN100 与 DN25/50 分别处理）
+                  IF #IsDN100 THEN
+                     #LifetimeRun := "DB_WTS_DN100_Lifetime".Active;
+                     IF #LifetimeRun THEN
+                        IF "DB_WTS_DN100_Lifetime".StartedJob <> "DB_WTS_DN100_Lifetime".PendingJob THEN
+                           "DB_WTS_DN100_Lifetime".SelectedCount := "DB_WTS_DN100_Lifetime".StartingCount;
+                           "DB_WTS_DN100_Lifetime".StartedJob := "DB_WTS_DN100_Lifetime".PendingJob;
+                        END_IF;
+                        #LifetimeEnergizedMs := "DB_WTS_DN100_Lifetime".EnergizedMs;
+                        #LifetimeCycleIntervalMs := "DB_WTS_DN100_Lifetime".CycleIntervalMs;
+                        #LifetimeFlowCheckEvery := "DB_WTS_DN100_Lifetime".FlowCheckEvery;
+                        #LifetimeTargetOpenCount := "DB_WTS_DN100_Lifetime".TargetOpenCount;
+                     END_IF;
+                  ELSE
+                     #LifetimeRun := SEL(G := #Line = USINT#50, IN0 := "DB_WTS_DN25_Lifetime".Active, IN1 := "DB_WTS_DN50_Lifetime".Active);
+                     IF #LifetimeRun THEN
+                     IF #Line = USINT#50 THEN
+                        IF "DB_WTS_DN50_Lifetime".StartedJob <> "DB_WTS_DN50_Lifetime".PendingJob THEN
+                           "DB_WTS_DN50_Lifetime".SelectedCount := "DB_WTS_DN50_Lifetime".StartingCount;
+                           "DB_WTS_DN50_Lifetime".StartedJob := "DB_WTS_DN50_Lifetime".PendingJob;
+                        END_IF;
+                     ELSIF "DB_WTS_DN25_Lifetime".StartedJob <> "DB_WTS_DN25_Lifetime".PendingJob THEN
+                        "DB_WTS_DN25_Lifetime".SelectedCount := "DB_WTS_DN25_Lifetime".StartingCount;
+                        "DB_WTS_DN25_Lifetime".StartedJob := "DB_WTS_DN25_Lifetime".PendingJob;
+                     END_IF;
+                     #LifetimeEnergizedMs := SEL(G := #Line = USINT#50, IN0 := "DB_WTS_DN25_Lifetime".EnergizedMs, IN1 := "DB_WTS_DN50_Lifetime".EnergizedMs);
+                     #LifetimeCycleIntervalMs := SEL(G := #Line = USINT#50, IN0 := "DB_WTS_DN25_Lifetime".CycleIntervalMs, IN1 := "DB_WTS_DN50_Lifetime".CycleIntervalMs);
+                     #LifetimeFlowCheckEvery := SEL(G := #Line = USINT#50, IN0 := "DB_WTS_DN25_Lifetime".FlowCheckEvery, IN1 := "DB_WTS_DN50_Lifetime".FlowCheckEvery);
+                     #LifetimeTargetOpenCount := SEL(G := #Line = USINT#50, IN0 := "DB_WTS_DN25_Lifetime".TargetOpenCount, IN1 := "DB_WTS_DN50_Lifetime".TargetOpenCount);
+                     END_IF;
+                  END_IF;
+                  #RunID := #Field.RunToken;
+                  #Result := 5;
+                  #FailedStep := 0;
+                  #StartedAtMs := #NowMs;
+                  #EndedAtMs := 0;
+                  #HeaderRequested := FALSE;
+                  #NextKey := 20;
+               END_IF;
+            END_IF;
+         20:
+         // 初始化：撤销线圈和气源命令，等待安全初态反馈齐全（关阀+无气+压力OK）
+            IF #Enter THEN #Request.Coil := 2; #Request.Air := 2; END_IF;
+            IF NOT #Boundary.CoilOn AND NOT #Field.AirCommand AND
+               #Field.StartPressureOK THEN #NextKey := 110; END_IF;
+         110:
+         // 建立总管通路：先确保总管阀关闭，再在许可下请求打开，等待打开反馈
+            IF #Closed[5] AND #Field.HeaderOpenPermit AND NOT #HeaderRequested THEN #Request.Ball[5] := 1; #HeaderRequested := TRUE; END_IF;
+            IF #Opened[5] THEN #NextKey := 120; END_IF;
+         120:
+         // 调压阀预置：入口阀必须关闭且调压许可；进入时发 T1Preset 脉冲，等到位 NOT #Closed[#Inlet] OR
+            IF NOT #Field.RegulatorPermit THEN #Fault := 2011;
+            ELSE
+               IF #Enter THEN #Request.T1Preset := TRUE; END_IF;
+               IF #Field.RegulatorsInPosition THEN #NextKey := 130; END_IF;
+            END_IF;
+         // ------------------------------------------------------------------
+         // 寿命循环与高压测量分支（Key=430/930 进入）
+         // ------------------------------------------------------------------
+            430,930:
+               // 测量就绪后：930 直接去 1010（低压测量）；
+               // 430 按是否寿命运行分流到 433（寿命）或 435（常规高压）
+               IF (#Key = 930) AND #MeterReady THEN #NextKey := 1010;
+               ELSIF (#Key = 430) AND #MeterReady THEN
+                  IF #LifetimeRun THEN #NextKey := 433; ELSE #NextKey := 435; END_IF;
+               END_IF;
+            431,432,931,932:
+               #CycleCoilOn := (#Key = 432) OR (#Key = 932);
+               #ProofCyclePhase(Enter := #Enter, StateMatched := (#Boundary.CoilOn = #CycleCoilOn), NowMs := #NowMs,
+                  DurationMs := SEL(G := #CycleCoilOn, IN0 := UDINT#1000, IN1 := UDINT#2000));
+               IF NOT #CycleCoilOn THEN
+                  #Request.Coil := 2;
+                  IF #ProofCyclePhase.Done THEN
+                     IF #ProofCycleCount = USINT#3 THEN
+                        #NextKey := SEL(G := #Key = 931, IN0 := INT#437, IN1 := INT#1015);
+                     ELSE #NextKey := #Key + 1;
+                     END_IF;
+                  END_IF;
+               ELSE
+                  #Request.Coil := 1;
+                  IF #ProofCyclePhase.Done THEN
+                     #ProofCycleCount := #ProofCycleCount + USINT#1;
+                     #Request.Coil := 2;
+                     #NextKey := #Key - 1;
+                  END_IF;
+               END_IF;
+            437:
+               #Request.Coil := 1;
+               IF #Boundary.CoilOn THEN #NextKey := 435; END_IF;
+            433,434:
+               // 寿命循环相位：433=释放相位，434=吸合相位
+               // 读取当前计数（按线号选择 DB），定时器按相位选择时长
+               #LifetimeCount := SEL(G := #Line = USINT#50, IN0 := "DB_WTS_DN25_Lifetime".SelectedCount, IN1 := "DB_WTS_DN50_Lifetime".SelectedCount);
+               IF #IsDN100 THEN #LifetimeCount := "DB_WTS_DN100_Lifetime".SelectedCount; END_IF;
+               #LifetimePhase(Enter := #Enter, StateMatched := (#Boundary.CoilOn = (#Key = 434)), NowMs := #NowMs,
+                  DurationMs := SEL(G := #Key = 434, IN0 := #LifetimeCycleIntervalMs, IN1 := #LifetimeEnergizedMs));
+               IF #Key = 433 THEN #Request.Coil := 2; ELSE #Request.Coil := 1; END_IF;
+               IF (#Key = 433) AND (#LifetimeCount >= #LifetimeTargetOpenCount) THEN
+                  #NextKey := 1310; // 达到目标次数，进入退出隔离
+               ELSIF #LifetimePhase.Done AND (#Key = 433) THEN #NextKey := 434; // 释放完成->吸合
+               ELSIF #LifetimePhase.Done THEN
+                  #NextKey := 433; // 吸合完成->释放
+                  // 每 N 次循环做一次流量检查（进入 436）
+                  IF (#LifetimeFlowCheckEvery <> UDINT#0) AND (#LifetimeCount <> UDINT#0) THEN
+                     IF (#LifetimeCount MOD #LifetimeFlowCheckEvery) = UDINT#0 THEN
+                        #LifetimeFlowSequence := #Sensor[1].Seq;
+                        #NextKey := 436;
+                     END_IF;
+                  END_IF;
+               END_IF;
+            436:
+               // 寿命流量检查：保持吸合，等待传感器新样本；流量>5 合格回 433，否则转不合格 1510
+               #Request.Coil := 1;
+               IF #Boundary.CoilOn AND #Sensor[1].Good AND (#Sensor[1].Seq <> UDINT#0) AND
+                  (#Sensor[1].Seq <> #LifetimeFlowSequence) AND (#Sensor[1].Ms = #NowMs) THEN
+                  IF #Sensor[1].Value > 5.0 THEN #NextKey := 433; ELSE #NextKey := 1510; END_IF;
+               END_IF;
+            435,460,465,470:
+               // 证明关闭流程：按相位逐步关闭阀，确保线圈吸合且目标阀关闭
+               #Request.Coil := 1;
+               CASE #Key OF
+                  435: #ProofClosePhase := 1;
+                  460: #ProofClosePhase := 2;
+                  465: #ProofClosePhase := 3;
+                  470: #ProofClosePhase := SEL(G := #IsDN100, IN0 := INT#3, IN1 := INT#4);
+               END_CASE;
+               #ProofCloseReady := "FC_WTS_ProofCloseTarget"(Phase := #ProofClosePhase, Inlet := #Inlet,
+                  Outlet := #Outlet, OutletClosed := #Closed[#Outlet], InletClosed := #Closed[#Inlet],
+                  FirstIsolationClosed := #Closed[#Isolation], Target => #Index);
+               IF NOT #Boundary.CoilOn OR NOT #ProofCloseReady THEN #Fault := 2012;
+               ELSIF #Closed[#Index] THEN
+                  // 目标阀已关，推进到下一相位
+                  CASE #Key OF
+                     435: #NextKey := 450;
+                     460: #NextKey := SEL(G := #IsDN100, IN0 := INT#470, IN1 := INT#465);
+                     465: #NextKey := 470;
+                     470: #NextKey := 480;
+                  END_CASE;
+               ELSIF NOT #Field.ValveBusy[#Index] THEN #Request.Ball[#Index] := 2; // 未忙则下发关闭
+               END_IF;
+            450:
+               // 预保压 3s：出口必须保持关闭且线圈吸合
+               #Request.Coil := 1;
+               IF NOT #Closed[#Outlet] OR NOT #Boundary.CoilOn THEN #Fault := 2012;
+               ELSIF #Elapsed >= T#3s THEN #NextKey := 460;
+               END_IF;
+            480:
+               // 证明关闭汇总：入口/隔离/吹扫隔离/出口全关且线圈吸合，测量就绪后转 490
+               #Request.Coil := 1;
+               IF NOT (#Closed[#Inlet] AND #Closed[#Isolation] AND #Closed[#PurgeIsolation] AND #Closed[#Outlet] AND #Boundary.CoilOn) THEN #Fault := 2012;
+               ELSIF #MeterReady THEN #NextKey := 490;
+               END_IF;
+            490:
+               // 线圈释放确认：释放后等待 10s 稳定，再进入 495
+               IF #Enter THEN #CoilOffConfirmed := FALSE; END_IF;
+               #Request.Coil := 2;
+               IF #Boundary.CoilOn THEN #CoilOffConfirmed := FALSE;
+               ELSIF NOT #CoilOffConfirmed THEN
+                  #CoilOffConfirmed := TRUE;
+                  #AirMs := #NowMs;
+               ELSIF (#NowMs - #AirMs) >= UDINT#10000 THEN #NextKey := 495;
+               END_IF;
+            495:
+               // 打开出口（DN100 同时打开吹扫隔离），为泄漏隔离建立路径
+               IF NOT #IsDN100 THEN #Request.Coil := 2; END_IF;
+               IF #Boundary.CoilOn OR NOT #Closed[#Inlet] OR NOT #Closed[#Isolation] THEN #Fault := 2012;
+               ELSIF #IsDN100 THEN
+                  IF NOT #Opened[#PurgeIsolation] AND NOT #Field.ValveBusy[#PurgeIsolation] THEN #Request.Ball[#PurgeIsolation] := 1; END_IF;
+                  IF NOT #Opened[#Outlet] AND NOT #Field.ValveBusy[#Outlet] THEN #Request.Ball[#Outlet] := 1; END_IF;
+                  IF #Opened[#PurgeIsolation] AND #Opened[#Outlet] THEN #NextKey := 515; END_IF;
+               ELSIF #Opened[#Outlet] THEN #NextKey := 515;
+               ELSIF NOT #Field.ValveBusy[#Outlet] THEN #Request.Ball[#Outlet] := 1;
+               END_IF;
+         130:
+         // 分支阀配置：
+         //   先校验传感器 3 有效、线圈释放、总管阀已开；
+         //   寿命运行：用 FC_WTS_PrepareBranchValves 计算准备请求并逐个下发；
+         //   常规运行：逐个打开入口/隔离/吹扫隔离/出口。
+            IF NOT #Sensor[3].Good OR #Boundary.CoilOn OR NOT #Opened[5] THEN #Fault := 2012;
+            ELSIF #LifetimeRun THEN
+               FOR #Index := #Inlet TO #Outlet DO #PrepareRequest[#Index] := USINT#0; END_FOR;
+               #PrepareReady := "FC_WTS_PrepareBranchValves"(Inlet := #Inlet,
+                  Feedback := "DB_WTS_SR40_ValveFeedback".Data, ValveControl := "DB_WTS_SR40_ValveControl".Data,
+                  ValveRequest := #PrepareRequest);
+               FOR #Index := #Inlet TO #Outlet DO
+                  IF NOT #Field.ValveBusy[#Index] AND NOT #Opened[#Index] THEN #Request.Ball[#Index] := #PrepareRequest[#Index]; END_IF;
+                  //IF NOT #Opened[#Index] THEN #WaitReason := 3000 + #Index; END_IF;
+               END_FOR;
+               IF #PrepareReady AND #Opened[#Inlet] AND #Opened[#Isolation] AND #Opened[#Outlet] THEN #NextKey := 140; END_IF;
+            ELSE
+               FOR #Index := #Inlet TO #Outlet DO
+                  IF NOT #Opened[#Index] THEN
+                     // #WaitReason := 3000 + #Index; // 等待原因细化为阀号
+                     IF NOT #Field.ValveBusy[#Index] THEN #Request.Ball[#Index] := 1; END_IF;
+                  END_IF;
+               END_FOR;
+               IF #Opened[#Inlet] AND #Opened[#Isolation] AND #Opened[#PurgeIsolation] AND #Opened[#Outlet] THEN #NextKey := 140; END_IF;
+            END_IF;
+         140:
+         // 路径确认：总管/入口/隔离/吹扫隔离/出口全开 + 调压到位 + 路径校验通过
+            IF NOT (#Opened[5] AND #Opened[#Inlet] AND #Opened[#Isolation] AND #Opened[#PurgeIsolation] AND #Opened[#Outlet] AND #Field.RegulatorsInPosition AND #Field.PathVerified) THEN #Fault := 2012;
+            ELSE #NextKey := 210;
+            END_IF;
+         210,710:
+         // 泵映射：按高压(210)/低压(710)目标计算频率，校验频率在 MinHz..MaxHz
+            #SelectedPressure := #Recipe.HighPressureTarget;
+            IF #Key = 710 THEN #SelectedPressure := #Recipe.LowPressureTarget; END_IF;
+            #SelectedHz := "FC_WTS_PumpMap"(TargetPressure_kgf_cm2 := #SelectedPressure, SmallPump := "DB_WTS_LargePumpPCRequest".PumpIndex = 0, Valid => #MapOK);
+            IF NOT #MapOK OR NOT ((#SelectedHz >= #Recipe.MinHz) AND (#SelectedHz <= #Recipe.MaxHz)) THEN #Fault := 2013;
+            ELSIF NOT #Field.PathVerified THEN
+               #Fault := SEL(G := #IsDN100, IN0 := INT#2013, IN1 := INT#2012);
+            ELSE #NextKey := #Key + 10;
+            END_IF;
+         220,720:
+         // 建压：进入时记录 BuildMs，DN100 下发 Profile/Frequency/Pressure；
+         // 等待 SetpointAccepted 后（DN100 使能 PID）转入稳定判定（310/810）
+            IF #Enter THEN
+               #BuildMs := #NowMs;
+               IF #IsDN100 THEN #Request.Profile := #Key; #Request.FrequencyHz := #SelectedHz; #Request.Pressure := #SelectedPressure; END_IF;
+            END_IF;
+            IF NOT #Opened[#Inlet] OR NOT #Field.PathVerified THEN #Fault := 2012;
+            ELSIF (#NowMs - #BuildMs) >= TIME_TO_UDINT(#Recipe.BuildTimeout) THEN #Fault := 2010;
+            ELSIF #Field.SetpointAccepted THEN
+               IF #IsDN100 THEN #Request.PIDCorrect := TRUE; END_IF;
+               #NextKey := #Key + 90; // 220->310, 720->810
+            END_IF;
+         310,810:
+         // 稳定判定：入口开+路径校验+设定值接受；DN100 使能 PID；
+         // 稳定窗口达标后转 320/820
+            IF NOT (#Opened[#Inlet] AND #Field.PathVerified AND #Field.SetpointAccepted) THEN #Fault := 2012;
+            ELSE
+               IF #IsDN100 THEN #Request.PIDCorrect := TRUE; END_IF;
+               IF #Field.StabilityWindowOK THEN
+                  #NextKey := #Key + 10;
+               END_IF;
+            END_IF;
+         320,820:
+         // 确认测量：设定值必须仍被接受；测量就绪后转 410/910
+            IF NOT #Field.SetpointAccepted THEN #Fault := 2014;
+            ELSIF #MeterReady THEN #NextKey := #Key + 90;
+            END_IF;
+         410,910:
+            IF NOT #LifetimeRun THEN
+               #Request.Coil := 1;
+               IF #Enter OR NOT #Boundary.CoilOn THEN
+                  #ProofFlowSequence := #Sensor[1].Seq;
+               ELSIF #Sensor[1].Good AND (#Sensor[1].Seq <> UDINT#0) AND
+                  (#Sensor[1].Seq <> #ProofFlowSequence) AND (#Sensor[1].Ms = #NowMs) AND (#Sensor[1].Value > 0.5) THEN
+                  #ProofCycleCount := USINT#1;
+                  #Request.Coil := 2;
+                  #NextKey := #Key + 21;
+               END_IF;
+            ELSE
+               IF #Enter THEN #Request.Coil := 1; END_IF;
+               IF #MeterReady THEN #NextKey := #Key + 10; END_IF;
+            END_IF;
+         420,920,510,1010:
+         // 测量结束/切换：510/1010 进入时释放线圈；
+         // 测量就绪后：510/1010 进入泄漏隔离，420/920 进入开态测量收尾。
+            IF ((#Key = 510) OR (#Key = 1010)) AND #Enter THEN #Request.Coil := 2; END_IF;
+            IF #MeterReady THEN
+               IF (#Key = 510) OR (#Key = 1010) THEN #NextKey := #Key + 5;
+               ELSE #NextKey := #Key + 10;
+               END_IF;
+            END_IF;
+         515,516,1015,1016:
+            #LeakIsolationReady := "FC_WTS_HighLeakIsolate"(ClosingIsolation := (#Key = 516) OR (#Key = 1016),
+               InletClosed := #Closed[#Inlet], IsolationClosed := #Closed[#Isolation], InletLost => #LeakInletLost,
+               CloseInlet => #LeakCloseInlet, CloseIsolation => #LeakCloseIsolation);
+            IF #LeakInletLost THEN #Fault := 2300 + #Inlet;
+            ELSIF #LeakIsolationReady THEN
+               IF (#Key = 515) OR (#Key = 1015) THEN #NextKey := #Key + 1; ELSE #NextKey := #Key + 2; END_IF;
+            ELSIF #LeakCloseInlet AND NOT #Field.ValveBusy[#Inlet] THEN #Request.Ball[#Inlet] := 2;
+            ELSIF #LeakCloseIsolation AND NOT #Field.ValveBusy[#Isolation] THEN #Request.Ball[#Isolation] := 2;
+            END_IF;
+         518,520,1018,1020:
+         // 泄漏测量收尾：测量就绪后推进（518->520, 520->610 低压重连, 1020->1310 退出隔离）
+            IF #MeterReady THEN
+               CASE #Key OF
+                  518: #NextKey := 520;
+                  520: #NextKey := 610;
+                  1018: #NextKey := 1020;
+                  1020: #NextKey := 1310;
+               END_CASE;
+            END_IF;
+         610:
+         // 低压重连前检查：入口/隔离必须关闭；DN100 下发 Profile=610/LowPressure；
+         // 等待 LowReconnectOK 后进入 620
+            IF NOT #Closed[#Inlet] THEN #Fault := 2300 + #Inlet;
+            ELSIF NOT #Closed[#Isolation] THEN #Fault := 2300 + #Isolation;
+            ELSE
+               IF #IsDN100 AND #Enter THEN #Request.Profile := 610; #Request.Pressure := #Recipe.LowPressureTarget; END_IF;
+               IF #Field.LowReconnectOK THEN #NextKey := 620; END_IF;
+            END_IF;
+         620:
+         // 低压重连预置：计算低压预置（失败故障 2013）；
+         // 进入时发 T1Preset 并请求打开入口/隔离；非进入且预置成功+阀开+路径校验后转 710
+            #LowPreset := "FC_WTS_LowReconnectPreset"(TargetPressure := #Recipe.LowPressureTarget,
+               MinHz := #Recipe.MinHz, MaxHz := #Recipe.MaxHz);
+            IF #LowPreset = 2013 THEN #Fault := #LowPreset;
+            ELSE
+               #Request.T1Preset := TRUE;
+               IF #IsDN100 AND #Enter THEN #Request.Profile := 620; END_IF;
+               IF #Enter AND #Closed[#Inlet] THEN #Request.Ball[#Inlet] := 1; END_IF;
+               IF #Enter AND #Closed[#Isolation] THEN #Request.Ball[#Isolation] := 1; END_IF;
+               IF NOT #Enter AND (#LowPreset = 1) AND #Opened[#Inlet] AND #Opened[#Isolation] AND #Field.PathVerified THEN
+                  #NextKey := 710;
+               END_IF;
+            END_IF;
+         1310:
+         // 退出隔离入口：撤销线圈/气源，DN100 下发 Profile=1310；
+         // 等待线圈释放+无气+退出隔离许可后转 1315
+            IF #Enter THEN #Request.Coil := 2; #Request.Air := 2; END_IF;
+            IF #IsDN100 AND #Enter THEN #Request.Profile := 1310; END_IF;
+            IF NOT #Boundary.CoilOn AND NOT #Field.AirCommand AND #Field.ExitIsolationPermit THEN #NextKey := 1315; END_IF;
+         1315:
+         // 退出隔离：DN100 关吹扫隔离阀，DN25/50 关入口/隔离；
+         // 隔离阀关闭（寿命运行还需入口关闭）后转 1320
+            IF NOT #Field.ExitIsolationPermit OR #Field.AirCommand THEN #Fault := 2016;
+            ELSIF #IsDN100 THEN
+               IF #Closed[#PurgeIsolation] THEN
+                  IF NOT #LifetimeRun OR #Closed[#Inlet] THEN #NextKey := 1320; END_IF;
+               ELSIF NOT #Field.ValveBusy[#PurgeIsolation] THEN #Request.Ball[#PurgeIsolation] := 2;
+               END_IF;
+            ELSE
+               FOR #Index := #Inlet TO #Isolation DO
+                  IF #Enter AND #Opened[#Index] THEN #Request.Ball[#Index] := 2; END_IF;
+               END_FOR;
+               IF #Closed[#Isolation] AND (NOT #LifetimeRun OR #Closed[#Inlet]) THEN #NextKey := 1320; END_IF;
+            END_IF;
+         1320:
+         // 吹扫准备：打开出口，等待吹扫压力/排放/气源许可；DN100 先确认吹扫隔离阀关闭。
+            IF #IsDN100 AND #Enter THEN #Request.Profile := 1320; END_IF;
+            IF #Field.AirCommand THEN #Fault := 2016;
+            ELSIF NOT #IsDN100 OR #Closed[#PurgeIsolation] THEN
+               IF NOT #Opened[#Outlet] THEN
+                  IF NOT #Field.ValveBusy[#Outlet] THEN #Request.Ball[#Outlet] := 1; END_IF;
+               ELSIF #Field.PurgePressureOK AND #Field.DrainReady AND #Field.AirPermit THEN #NextKey := 1325;
+               END_IF;
+            END_IF;
+         1325:
+         // 吹扫前确认：出口开、吹扫压力/排放/气源许可、无气源命令；DN100 保持吹扫隔离。
+         // 释放线圈后转 1330
+            IF NOT (#Opened[#Outlet] AND #Field.PurgePressureOK AND #Field.DrainReady AND #Field.AirPermit AND
+               (NOT #IsDN100 OR #Closed[#PurgeIsolation])) OR #Field.AirCommand THEN #Fault := 2016;
+            ELSE
+               #Request.Coil := 2;
+               IF NOT #Boundary.CoilOn THEN #NextKey := 1330; END_IF;
+            END_IF;
+         1330:
+         // 吹扫执行：由 FB_WTS_ManualPurge 子状态机推进 PurgeStep；
+         // 监控 AirSeen（气源实际出现过）、AirIsolated（DN100 隔离完成）；
+         // 子状态机 Fault 置 2016，Done 后转 1340
+            IF #Enter THEN #AirSeen := FALSE; END_IF;
+            IF NOT (#Field.AirPermit AND #Field.DrainReady AND
+               SEL(G := #IsDN100, IN0 := #Closed[#Isolation] AND #Opened[#Outlet], IN1 := #Field.PurgePathVerified)) OR
+               (#Enter AND (#Field.AirCommand OR #Boundary.CoilOn)) OR
+               (#PurgeStep <= 36 AND #AirSeen AND NOT #Field.AirCommand) THEN #Fault := 2016;
+            ELSE
+               IF #Field.AirCommand THEN #AirSeen := TRUE; END_IF;
+               #Purge(Step := #PurgeStep, PathReady := TRUE, CoilOn := #Boundary.CoilOn, AirOn := #Field.AirCommand);
+               IF #Purge.Fault THEN #Fault := 2016;
+               ELSE
+                  #Request.Air := #Purge.AirRequest;
+                  #Request.Coil := #Purge.CoilRequest;
+                  // DN100 在 37 步需等 AirIsolated 后才推进
+                  IF NOT #IsDN100 OR (#PurgeStep <> 37) OR #Field.AirIsolated THEN #PurgeStep := #Purge.NextStep; END_IF;
+                  IF #Purge.Done THEN #NextKey := 1340; END_IF;
+               END_IF;
+            END_IF;
+         1340:
+         // 合格退出收尾：
+         //   DN100：确认无气源命令、气源隔离、释放线圈、下发退出阀目标（入口/吹扫隔离关，出口开），
+         //          等待目标到位+最终残余校验+测量就绪 -> 1490 合格
+         //   DN25/50：无气源命令后释放线圈，等线圈释放+最终残余校验+测量就绪 -> 1490 合格
+            IF #Enter THEN #OffRequested := FALSE; END_IF;
+            IF #IsDN100 THEN
+               IF #Enter THEN #ExitTargetsRequested := FALSE; END_IF;
+               IF #Field.AirCommand AND NOT (#Closed[#PurgeIsolation] AND #Opened[#Outlet] AND #Boundary.CoilOn AND #Field.AirPermit) THEN #Fault := 2016;
+               ELSIF #Field.AirIsolated AND NOT #Field.AirCommand THEN
+                  IF NOT #OffRequested THEN #Request.Coil := 2; #OffRequested := TRUE;
+                  ELSIF NOT #Boundary.CoilOn AND #Field.ExitIsolationPermit AND #Field.DrainReady THEN
+                     IF NOT #ExitTargetsRequested AND #Sound[#Inlet] AND #Sound[#PurgeIsolation] AND #Sound[#Outlet] AND
+                        NOT #Field.ValveBusy[#Inlet] AND NOT #Field.ValveBusy[#PurgeIsolation] AND NOT #Field.ValveBusy[#Outlet] THEN
+                        IF NOT #Closed[#Inlet] THEN #Request.Ball[#Inlet] := 2; END_IF;
+                        IF NOT #Closed[#PurgeIsolation] THEN #Request.Ball[#PurgeIsolation] := 2; END_IF;
+                        IF NOT #Opened[#Outlet] THEN #Request.Ball[#Outlet] := 1; END_IF;
+                        #ExitTargetsRequested := TRUE;
+                     ELSIF #ExitTargetsRequested AND
+                        "FC_WTS_ExitValveTargetsReached"(InletClosed := #Closed[#Inlet], IsolationClosed := #Closed[#PurgeIsolation], OutletOpen := #Opened[#Outlet]) AND
+                        #Field.FinalResidualVerified AND #MeterReady THEN
+                        #NextKey := 1490; #Result := 1;
+                     END_IF;
+                  END_IF;
+               END_IF;
+            ELSIF #Field.AirCommand AND NOT (#Closed[#Isolation] AND #OutletOK AND #Boundary.CoilOn AND #Field.AirPermit AND #Field.DrainReady) THEN #Fault := 2016;
+            ELSIF NOT #Field.AirCommand THEN
+               IF NOT #OffRequested THEN #Request.Coil := 2; #OffRequested := TRUE;
+               ELSIF NOT #Boundary.CoilOn AND #Field.FinalResidualVerified AND #MeterReady THEN #NextKey := 1490; #Result := 1; END_IF;
+            END_IF;
+         1510,1610,1710:
+         // 不合格/中止/故障入口：统一撤气，DN100 下发 Profile；
+         // 推进到对应 x20 退出矩阵步骤
+            #Request.WithdrawAir := TRUE;
+            IF #IsDN100 THEN #Request.Profile := #Key; END_IF;
+            #NextKey := (#Key / 100) * 100 + 20;
+         1520,1620,1720:
+         // 退出矩阵：按线型/状态执行关阀+撤气+释放线圈；
+         // DN100 等 ExitMatrixComplete；DN25/50 故障(1720)等入口关+出口开+残余校验+无线圈；
+         // DN25/50 不合格或中止主动执行退出阀位，不只等待到位反馈。
+         // 超过 Deadline（非 17xx）报 2017
+            #Request.WithdrawAir := TRUE;
+            IF #IsDN100 THEN
+               #Request.Air := 2;
+               #Request.Coil := 2;
+               IF #Sound[#Inlet] AND NOT #Field.ValveBusy[#Inlet] AND NOT #Closed[#Inlet] THEN #Request.Ball[#Inlet] := 2; END_IF;
+               IF #Sound[#PurgeIsolation] AND NOT #Field.ValveBusy[#PurgeIsolation] AND NOT #Closed[#PurgeIsolation] THEN #Request.Ball[#PurgeIsolation] := 2; END_IF;
+               IF #Sound[#Outlet] AND NOT #Field.ValveBusy[#Outlet] AND NOT #Opened[#Outlet] THEN #Request.Ball[#Outlet] := 1; END_IF;
+               IF #Field.ExitMatrixComplete AND NOT #Field.AirCommand THEN #NextKey := #State * 100 + 90;
+               ELSIF (#Elapsed >= #Deadline) AND (#State <> 17) THEN #Fault := 2017;
+               END_IF;
+            ELSIF #Key = 1720 THEN
+               #Request.Air := 2;
+               #Request.Coil := 2;
+               IF #Sound[#Inlet] AND NOT #Field.ValveBusy[#Inlet] AND NOT #Closed[#Inlet] THEN #Request.Ball[#Inlet] := 2; END_IF;
+               IF #Sound[#Outlet] AND NOT #Field.ValveBusy[#Outlet] AND NOT #Opened[#Outlet] THEN #Request.Ball[#Outlet] := 1; END_IF;
+               IF #Closed[#Inlet] AND #Opened[#Outlet] AND #Field.FinalResidualVerified AND NOT #Field.AirCommand AND NOT #Boundary.CoilOn THEN #NextKey := 1790; END_IF;
+            ELSE
+               #Request.Air := 2;
+               #Request.Coil := 2;
+               FOR #Index := #Inlet TO #Isolation DO
+                  IF #Sound[#Index] AND NOT #Field.ValveBusy[#Index] AND NOT #Closed[#Index] THEN #Request.Ball[#Index] := 2; END_IF;
+               END_FOR;
+               IF #Sound[#Outlet] AND NOT #Field.ValveBusy[#Outlet] AND NOT #Opened[#Outlet] THEN #Request.Ball[#Outlet] := 1; END_IF;
+               IF #Field.ExitMatrixComplete AND NOT #Field.AirCommand AND
+                  ((NOT #LifetimeRun AND (#Key = 1620)) OR NOT #Boundary.CoilOn) THEN
+                  #NextKey := #State * 100 + 90;
+               ELSIF #Elapsed >= #Deadline THEN #Fault := 2017;
+               END_IF;
+            END_IF;
+         1490,1590,1690:
+         // 终态确认：Confirm 上升沿复位到 10；安全设备动作已在退出步骤完成，
+         // 此处不重复拦住复位（保证故障/不合格也能复位重来）
+            IF #ConfirmEdge THEN
+               #NextKey := 10;
+               #RunID := UDINT#0;
+               #FailedStep := 0;
+               #FirstFault := 0;
+               #Result := 0;
+               #SafeToRemove := FALSE;
+            END_IF;
+         1790:
+            // 故障终态等待位：由 Confirm（在顶部 State=17 分支）复位
+            #WaitReason := #Key;
+         ELSE #Fault := 2018; // 非法 Key 兜底
+      END_CASE;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 15) 故障兜底：任何分支内置的 Fault 统一转 1710（故障退出）
+   // ------------------------------------------------------------------------
+   IF #Fault <> 0 THEN #NextKey := 1710; END_IF;
+
+   // ------------------------------------------------------------------------
+   // 16) 进入 1510/1610/1710 时的公共处理：
+   //     - 清空 Request 并强制撤气/释放线圈
+   //     - 记录 FailedStep 与 FirstFault（仅首次）
+   //     - Result = 退出态编号 - 13（15->2, 16->3, 17->4）
+   // ------------------------------------------------------------------------
+   IF ((#NextKey = 1510) OR (#NextKey = 1610) OR (#NextKey = 1710)) AND (#NextKey <> #Key) THEN
+      #Request := #EmptyRequest;
+      #Request.WithdrawAir := TRUE;
+      #Request.Air := 2;
+      #Request.Coil := 2;
+      IF #FirstFault = 0 THEN
+         #FailedStep := #Key;
+         IF #NextKey = 1710 THEN #FirstFault := #Fault;
+         ELSIF #NextKey = 1510 THEN #FirstFault := 2109; ELSE #FirstFault := 2019; END_IF;
+      END_IF;
+      IF NOT ((#NextKey = 1710) AND (#State = 15) AND (#Result = 2)) THEN
+         #Result := (#NextKey / 100) - 13;
+      END_IF;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 17) 结束时刻记录：首次进入 14xx~17xx 时记录 EndedAtMs
+   // ------------------------------------------------------------------------
+   IF ((#NextKey / 100) >= 14) AND ((#NextKey / 100) <= 17) AND (#State < 14) THEN
+      #EndedAtMs := #NowMs;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 18) 状态更新：State/SubStep 由 NextKey 拆分得到
+   // ------------------------------------------------------------------------
+   IF (#Key = 10) OR (#NextKey = 10) THEN
+      #ProofPressureDrop := 0.0;
+      #HighLeakPressureDrop := 0.0;
+      #LowLeakPressureDrop := 0.0;
+   ELSIF #MeterReady THEN
+      CASE #Key OF
+         480: #ProofPressureDrop := #Meter.Proof.Drop;
+         520: #HighLeakPressureDrop := #Meter.High.Drop;
+         1020:
+            IF (#Meter.Low.Result = USINT#1) OR (#Meter.Low.Result = USINT#2) THEN
+               #LowLeakPressureDrop := #Meter.Low.Drop;
+            END_IF;
+      END_CASE;
+   END_IF;
+   #State := #NextKey / 100;
+   #SubStep := #NextKey MOD 100;
+END_FUNCTION_BLOCK
+
+
+// ----------------------------------------------------------------------------
+// 三条线的自动测试 FB 实例 DB
+// ----------------------------------------------------------------------------
+DATA_BLOCK "DB_WTS_DN25_AutoTest"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+"FB_WTS_BranchAutoTest"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN50_AutoTest"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+"FB_WTS_BranchAutoTest"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_WTS_DN100_AutoTest"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+"FB_WTS_BranchAutoTest"
+BEGIN
+END_DATA_BLOCK

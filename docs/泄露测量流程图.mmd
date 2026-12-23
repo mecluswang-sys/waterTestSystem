@@ -1,0 +1,20 @@
+flowchart TD
+    A["510<br/>释放线圈"] --> B["515<br/>关闭入口阀"]
+    B --> C["516<br/>关闭隔离阀"]
+    C --> D["518<br/>确认压力采样"]
+    D --> E["520<br/>统一泄漏测量<br/>(HighLeakMs / HighDropMax)"]
+    E --> F["610<br/>低压重连"]
+    F --> G["620<br/>低压预置<br/>(T1Preset + 开入口/隔离)"]
+    G --> H["710～930<br/>低压建压及测量"]
+    H --> I["1010<br/>释放线圈"]
+    I --> J["1015<br/>关闭入口阀"]
+    J --> K["1016<br/>关闭隔离阀"]
+    K --> L["1018<br/>确认压力采样"]
+    L --> M["1020<br/>统一泄漏测量<br/>(LowLeakMs / LowLimit)"]
+    M --> N["1310<br/>退出隔离"]
+
+    %% 关键判据/动作标注
+    E -.-> E1["LeakWindow<br/>Done → Ready<br/>Failed → ProductFail → 1510"]
+    M -.-> M1["Count < SampleCount → Invalid(6)<br/>Drop > LowLimit → ProductFail → 1510"]
+    D -.-> D1["NewSample 即 Ready"]
+    L -.-> L1["NewSample 即 Ready"]

@@ -1,0 +1,775 @@
+﻿// ============================================================================
+// 文件说明：
+//   本文件实现 WTS 测量子系统，包含：
+//     1) 测量采样结构 WTS_MSample（单点压力样本）
+//     2) 测量方法配方 WTS_MRecipe（采样数、间隔、各阶段时长、判据阈值）
+//     3) 配方装载函数 FC_WTS_LoadMeasureMethod（默认方法）
+//     4) 配方合法性校验函数 WTS_MRecipeOK
+//     5) 测量边界结构 WTS_MBoundary（能力/路径/包络/稳定/起始条件等）
+//     6) 测量摘要结构 WTS_MSummary（耐压/高压内泄漏/低压泄漏三段摘要）
+//     7) 测量子状态机 FB_WTS_BranchMeasure
+//
+//   设计原则：
+//     - PLC 只保留"耐压、高压内泄漏、低压泄漏"三段摘要（WTS_MSummary），
+//       详细历史由 PC 数据库保存，避免 PLC 存储膨胀。
+//     - 测量配方在 State=0/SubStep=20（即主状态机 Key=20 初始化）时整体锁存到
+//       Locked，运行期只读 Locked，防止运行中被改写。
+//     - 每个测量步骤通过 StepKey = State*100 + SubStep 与主状态机对齐，
+//       主状态机只关心 Ready/ProductFail/Invalid，不解释测量内部细节。
+//     - 采样窗口（PressureWindow）负责耐压/泄漏的压降计算与判据判定，
+//       本 FB 负责时序编排与样本有效性校验。
+// ============================================================================
+
+
+// ----------------------------------------------------------------------------
+// 单个压力采样点：由传感器适配层每扫描刷新，带序号与时间戳。
+// Seq 用于检测"新样本"，Ms 用于样本时效性校验（防止用旧样本充数）。
+// Unit：1=压力（kgf/cm²），其他值由上层约定（此处仅 Unit=1 参与耐压判定）。
+// ----------------------------------------------------------------------------
+TYPE "WTS_MSample"
+VERSION : 0.2
+   STRUCT
+      Id : Int;          // 物理传感器编号（与 PressureId / ProofId 对应）
+      Seq : UDInt;       // 采样序号（递增，用于 NewSample 判定）
+      Ms : UDInt;        // 采样时间戳（毫秒，用于时效性与窗口基准）
+      Value : Real;      // 采样值（压力）
+      Unit : Int;        // 单位：1=压力
+      Good : Bool;       // 样本有效（传感器正常、未超量程等）
+   END_STRUCT;
+END_TYPE
+
+
+// ----------------------------------------------------------------------------
+// 测量方法配方：一次测量所需的全部时序与判据参数。
+// 由 FC_WTS_LoadMeasureMethod 装载默认值，由 WTS_MRecipeOK 校验合法性。
+// ----------------------------------------------------------------------------
+TYPE "WTS_MRecipe"
+VERSION : 0.3
+    STRUCT
+      // ==========================
+      // 配方管理
+      // ==========================
+        Approved      : Bool;		// 配方已批准（必须 TRUE 才合法）
+        RecipeVersion : UDInt;		// 配方版本（必须 >0 才合法）
+      // ==========================
+      // 内部采样方法参数
+      // ==========================
+        SampleCount   : USInt;		// 采样次数（2..9，用于耐压/低压泄漏的样本数要求）
+      SampleGapMs : UDInt;       	// 采样最大间隔（样本时效性上限，>0）
+      SettleMs : UDInt;          	// 进入测量后的稳定等待时间（Count 开始计数前的静置）
+      ResponseMs : UDInt;        	// 响应时间（SettleMs 必须 < ResponseMs，作为时序合理性校验）
+
+      // ==========================
+      // 耐压测试
+      // ==========================
+        ProofMs       : UDInt;		// 耐压保持时间（>0）
+      ProofDropMax : Real;        // 耐压允许最大压降
+      // ==========================
+      // 高压泄漏测试
+      // ==========================
+      HighLeakMs : UDInt;        // 高压内泄漏窗口时长（>0）
+      HighDropMax : Real;        // 高压段最大允许压降（>=0）
+      // ==========================
+      // 低压泄漏测试
+      // ==========================
+      LowLeakMs : UDInt;         // 低压泄漏窗口时长（>0）
+      LowLimit : Real;           // 低压泄漏最大允许压降（>=0）
+
+        // 压力采样数组位置，不是物理传感器编号
+        PressurePoint : USInt;		// 测量用压力点号（4..8，对应 Sensor[] 下标）
+
+        // 耐压采样数组位置
+        ProofPoint    : USInt;
+
+        // 预期物理传感器编号
+        PressureId    : Int;
+        ProofId       : Int;
+
+        // 压力单位编码
+        PressureUnit  : Int;
+
+    END_STRUCT;
+END_TYPE
+
+
+
+// ----------------------------------------------------------------------------
+// 配方装载函数：写入默认测量方法。
+// 注意：此处未设置 RecipeVersion / HighDropMax / LowLimit，
+// 由上层（配方管理）补全后再经 WTS_MRecipeOK 校验。
+// ----------------------------------------------------------------------------
+FUNCTION "FC_WTS_LoadMeasureMethod" : Void
+   VAR_IN_OUT
+      Recipe : "WTS_MRecipe";
+   END_VAR
+BEGIN
+   #Recipe.Approved := TRUE;              // 默认已批准
+   #Recipe.SampleCount := USINT#3;        // 默认采样 3 次
+   #Recipe.SampleGapMs := UDINT#10000;    // 采样最大间隔 10s
+   #Recipe.SettleMs := UDINT#2000;        // 静置 2s 后开始计数
+   #Recipe.ResponseMs := UDINT#5000;      // 响应时间 5s（用于 SettleMs<ResponseMs 校验）
+   #Recipe.PressurePoint := USINT#7;      // 默认使用 7 号压力点
+END_FUNCTION
+
+
+// ----------------------------------------------------------------------------
+// 配方合法性校验：所有字段必须满足约束，且 CapabilityOK（设备能力）必须为真。
+// 校验项：
+//   Approved=TRUE
+//   RecipeVersion>0
+//   SampleCount 在 2..9
+//   SampleGapMs>0
+//   SettleMs < ResponseMs（时序合理性，防止静置超过响应窗口）
+//   HighLeakMs>0, LowLeakMs>0
+//   PressurePoint 在 4..8（对应 Sensor[4..8]）
+//   HighDropMax>=0, LowLimit>=0
+// ----------------------------------------------------------------------------
+FUNCTION "WTS_MRecipeOK" : Bool
+VERSION : 0.3
+
+VAR_INPUT
+    R            : "WTS_MRecipe";
+    CapabilityOK : Bool;
+END_VAR
+
+BEGIN
+
+    #WTS_MRecipeOK :=
+
+        #CapabilityOK
+
+        AND #R.Approved
+
+        AND (#R.RecipeVersion > UDINT#0)
+
+        // 采样次数
+        AND (#R.SampleCount >= USINT#2)
+        AND (#R.SampleCount <= USINT#9)
+
+        // 采样周期
+        AND (#R.SampleGapMs > UDINT#0)
+
+        // 稳定等待时间
+        AND (#R.SettleMs < #R.ResponseMs)
+
+        // 测量时间
+        AND (#R.ProofMs > UDINT#0)
+        AND (#R.HighLeakMs > UDINT#0)
+        AND (#R.LowLeakMs > UDINT#0)
+
+        // 数组下标合法性
+        AND (#R.PressurePoint >= USINT#1)
+        AND (#R.PressurePoint <= USINT#9)
+
+        AND (#R.ProofPoint >= USINT#1)
+        AND (#R.ProofPoint <= USINT#9)
+
+        // 传感器编号
+        AND (#R.PressureId > 0)
+        AND (#R.ProofId > 0)
+
+        // 单位编码
+        AND (#R.PressureUnit > 0)
+
+        // 独立压降限值
+        AND (#R.ProofDropMax >= 0.0)
+        AND (#R.HighDropMax >= 0.0)
+        AND (#R.LowLimit >= 0.0);
+
+END_FUNCTION
+
+
+
+// ----------------------------------------------------------------------------
+// 测量边界结构：由适配层每扫描刷新，测量 FB 只读。
+// 语义为"当前是否满足测量前提条件"，用于 Invalid(ErrorCode=3) 判定与窗口启动。
+// ----------------------------------------------------------------------------
+TYPE "WTS_MBoundary"
+VERSION : 0.2
+   STRUCT
+      CapabilityOK : Bool;              // 设备能力满足（量程/精度等）
+      PathOK : Bool;                    // 测量路径正确（阀位/管路）
+      EnvelopeOK : Bool;                // 压力在包络范围内
+      StableOK : Bool;                  // 压力稳定（用于 CurrentReady）
+      StartConditionsOK : Bool;         // 测量起始条件满足
+      CoilOn : Bool;                    // 线圈当前状态（用于边沿判定 410/910 与 510/1010）
+      SourceAndSetpointsUnchanged : Bool; // 源与设定值未变化（防运行中扰动）
+      LeakInletClosed : Bool;           // 泄漏测量时入口阀已关
+      LeakIsolationClosed : Bool;       // 泄漏测量时隔离阀已关
+      NoMakeup : Bool;                  // 无补压（泄漏测量前提）
+      TrendHealthy : Bool;              // 趋势健康（无异常波动）
+   END_STRUCT;
+END_TYPE
+
+
+// ----------------------------------------------------------------------------
+// 测量摘要：PLC 只保留三段（耐压/高压内泄漏/低压泄漏）的摘要，
+// 详细历史由 PC 数据库保存。
+// Result：0=未完成, 1=合格, 2=不合格。
+// ----------------------------------------------------------------------------
+TYPE "WTS_MSummary"
+VERSION : 0.2
+   STRUCT
+      StartTimeMs : UDInt;   // 窗口起始时间
+      EndTimeMs : UDInt;     // 窗口结束时间
+      StartPressure : Real;  // 起始压力
+      EndPressure : Real;    // 结束压力
+      Drop : Real;           // 压降 = StartPressure - EndPressure
+      Limit : Real;          // 判据上限
+      Count : USInt;         // 采样计数
+      Result : USInt;        // 0=未完成, 1=合格, 2=不合格
+   END_STRUCT;
+END_TYPE
+
+
+// ============================================================================
+// 测量子状态机 FB_WTS_BranchMeasure
+// ----------------------------------------------------------------------------
+// 输入：
+//   Line/State/SubStep/Enter/NowMs/RunID : 与主状态机同步
+//   Sensor[1..9] : 传感器样本数组
+//   Recipe       : 测量配方（State=0/SubStep=10 用 Candidate，其余用锁存 Recipe）
+//   Field        : 测量边界（只读）
+// 输出：
+//   Ready        : 当前测量步骤完成（主状态机据此推进 NextKey）
+//   ProductFail  : 产品不合格（主状态机据此转 1510）
+//   Invalid      : 测量无效（主状态机据此以 2100+ErrorCode 故障）
+//   RecipeValid  : 配方合法性（State=0/SubStep=10 供主状态机计算 RecipeReady）
+//   ErrorCode    : 错误码（1=未激活/配方无效, 3=边界/路径不满足, 5=样本无效, 6=样本超时）
+//   High/Low/Proof : 三段摘要
+//
+// 时序要点：
+//   - State=0/SubStep=10：只做配方校验，不激活运行（ActiveRun=0）。
+//   - State=0/SubStep=20 且 Changed：锁存 Recipe 到 Locked，激活 ActiveRun=RunID。
+//   - 运行期 ActiveRun 必须等于 RunID 且 RecipeValid，否则 Invalid(1)。
+//   - StepKey=480 为"耐压"专用分支（Proof 摘要），DN100 用 Sensor[8] 且 Id=18，
+//     其他线用 Sensor[8] 且 Id=8(DN25)/13(DN50)。
+//   - 采样计数：仅在 CurrentReady && NewSample && 已过 SettleMs 时 Count++。
+// ============================================================================
+FUNCTION_BLOCK "FB_WTS_BranchMeasure"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.2
+   VAR_INPUT
+      Line : USInt;                        // 线号：25/50/100
+      State : Int;                         // 主状态（来自主状态机）
+      SubStep : Int;                       // 子步（来自主状态机）
+      Enter : Bool;                        // 是否刚进入当前 Key
+      NowMs : UDInt;                       // 当前毫秒时基
+      RunID : UDInt;                       // 本次运行 ID
+      Field : "WTS_MBoundary";             // 测量边界（只读）
+   END_VAR
+   VAR_IN_OUT
+      Sensor : Array[1..9] of "WTS_MSample"; // 传感器样本
+      Recipe : "WTS_MRecipe";              // 测量配方（State=0/10 为 Candidate，其余为锁存 Recipe）
+   END_VAR
+   VAR_OUTPUT
+      Ready : Bool;                        // 当前测量步骤完成
+      ProductFail : Bool;                  // 产品不合格
+      Invalid : Bool;                      // 测量无效（触发 2100+ErrorCode）
+      RecipeValid : Bool;                  // 配方合法性
+      ErrorCode : Int;                     // 错误码
+      High : "WTS_MSummary";               // 高压内泄漏摘要
+      Low : "WTS_MSummary";                // 低压泄漏摘要
+      Proof : "WTS_MSummary";              // 耐压摘要
+   END_VAR
+   VAR
+      Locked : "WTS_MRecipe";              // 锁存后的测量配方（运行期只读）
+      ActiveRun : UDInt;                   // 当前激活的 RunID（0=未激活）
+      LastState : Int := -1;               // 上一扫描 State（Changed 判定）
+      LastSub : Int;                       // 上一扫描 SubStep
+      LastCoil : Bool;                     // 上一扫描线圈状态（410/910/510/1010 边沿判定）
+      EntryMs : UDInt;                     // 进入当前测量步骤的时刻（SettleMs 基准）
+      StartPressure : Real;                // 进入步骤时的起始压力（Low.Drop 基准）
+      Count : USInt;                       // 有效样本计数（用于耐压/低压泄漏样本数要求）
+      LastSeq : UDInt;                     // 上一有效样本 Seq（NewSample 判定）
+      LastP8Seq : UDInt;                   // 耐压分支（480）上一 Seq
+      ProofWindow : "FB_WTS_PressureWindow"; // 耐压压力窗口（ProofMs）
+      HighLeakWindow : "FB_WTS_PressureWindow";
+      LowLeakWindow : "FB_WTS_PressureWindow";
+      LastSampleMs : UDInt;                // 上一有效样本时间戳（时效性基准）
+      LastPressure : Real;                 // 上一有效样本压力值
+      SampleInitialized : Bool;
+      LeakCaptured : Bool;
+      LeakDone : Bool;
+   END_VAR
+   VAR_TEMP
+      Point : Int;                         // 当前测量压力点号
+      StepKey : Int;                       // State*100+SubStep
+      Changed : Bool;                      // 步骤是否变化（含 Enter）
+      NewSample : Bool;                    // 是否有新样本（Seq 变化）
+      CurrentReady : Bool;                 // 当前步骤的"可采样"条件
+      IsDN100 : Bool;                      // 是否 DN100
+      SampleAgeBaseMs : UDInt;             // 样本时效性基准（DN100 用 Sensor.Ms，其他用 LastSampleMs）
+      LeakLimit : Real;
+      LeakCapture : Bool;
+      LeakWindowDone : Bool;
+      LeakWindowFailed : Bool;
+   END_VAR
+BEGIN
+   // ------------------------------------------------------------------------
+   // 1) 基础变量与输出复位
+   // ------------------------------------------------------------------------
+   #IsDN100 := #Line = USINT#100;
+   #StepKey := (#State * 100) + #SubStep;
+   #Changed := (#State <> #LastState) OR (#SubStep <> #LastSub) OR #Enter;
+   #LastState := #State;
+   #LastSub := #SubStep;
+   #Ready := FALSE;
+   #Invalid := FALSE;
+   #ProductFail := FALSE;
+   #ErrorCode := 0;
+
+   // ------------------------------------------------------------------------
+   // 2) State=0/SubStep=10（主状态机 Key=10 待机预检）：
+   //    只做配方合法性校验（用 Candidate 配方），不激活运行。
+   //    主状态机用 RecipeValid 计算 RecipeReady。
+   // ------------------------------------------------------------------------
+   IF (#State = 0) AND (#SubStep = 10) THEN
+      #RecipeValid := "WTS_MRecipeOK"(R := #Recipe, CapabilityOK := #IsDN100 OR #Field.CapabilityOK);
+      #ActiveRun := 0;
+      #LastCoil := #Field.CoilOn;
+      RETURN;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 3) State=0/SubStep=20（主状态机 Key=20 初始化）且步骤变化：
+   //    锁存 Recipe 到 Locked，并激活 ActiveRun=RunID（RunID 非 0 且配方合法时）。
+   //    同时清空三段摘要 Result 与 Count，开始新一轮测量。
+   // ------------------------------------------------------------------------
+   // =========================================================
+// 新任务初始化
+// Key = 20
+// =========================================================
+
+IF (#State = 0)
+    AND (#SubStep = 20)
+    AND #Changed THEN
+
+    // 锁存配方
+    #Locked := #Recipe;
+
+    #RecipeValid :=
+        "WTS_MRecipeOK"(
+            R := #Locked,
+            CapabilityOK := #Field.CapabilityOK
+        );
+
+    // 清除上次任务状态
+    #ActiveRun := UDINT#0;
+
+    #Count := USINT#0;
+
+    #LastSeq := UDINT#0;
+    #LastP8Seq := UDINT#0;
+
+    #LastSampleMs := UDINT#0;
+    #LastPressure := 0.0;
+
+    #EntryMs := UDINT#0;
+    #StartPressure := 0.0;
+
+    // 清除耐压结果
+    #Proof.StartTimeMs := UDINT#0;
+    #Proof.EndTimeMs := UDINT#0;
+    #Proof.StartPressure := 0.0;
+    #Proof.EndPressure := 0.0;
+    #Proof.Drop := 0.0;
+    #Proof.Limit := 0.0;
+    #Proof.Count := USINT#0;
+    #Proof.Result := USINT#0;
+
+    // 清除高压泄漏结果
+    #High.StartTimeMs := UDINT#0;
+    #High.EndTimeMs := UDINT#0;
+    #High.StartPressure := 0.0;
+    #High.EndPressure := 0.0;
+    #High.Drop := 0.0;
+    #High.Limit := 0.0;
+    #High.Count := USINT#0;
+    #High.Result := USINT#0;
+
+    // 清除低压泄漏结果
+    #Low.StartTimeMs := UDINT#0;
+    #Low.EndTimeMs := UDINT#0;
+    #Low.StartPressure := 0.0;
+    #Low.EndPressure := 0.0;
+    #Low.Drop := 0.0;
+    #Low.Limit := 0.0;
+    #Low.Count := USINT#0;
+    #Low.Result := USINT#0;
+
+    // 复位测量窗口
+    #ProofWindow(
+        Reset := TRUE,
+        Capture := FALSE,
+        NowMs := #NowMs,
+        Pressure := 0.0,
+        DurationMs := UDINT#0,
+        Limit := 0.0,
+        Proof := TRUE
+    );
+
+   #HighLeakWindow(
+      Reset := TRUE,
+      Capture := FALSE,
+      NowMs := #NowMs,
+      Pressure := 0.0,
+      DurationMs := UDINT#0,
+      Limit := 0.0,
+      Proof := FALSE
+   );
+
+   #LowLeakWindow(
+        Reset := TRUE,
+        Capture := FALSE,
+        NowMs := #NowMs,
+        Pressure := 0.0,
+        DurationMs := UDINT#0,
+        Limit := 0.0,
+        Proof := FALSE
+    );
+
+    // 只有合法任务才允许锁存 RunID
+    IF #RecipeValid AND (#RunID <> UDINT#0) THEN
+        #ActiveRun := #RunID;
+    END_IF;
+
+END_IF;
+
+   // ------------------------------------------------------------------------
+   // 4) 运行期激活校验：ActiveRun 必须等于 RunID 且 RecipeValid，
+   //    否则 Invalid(1)，主状态机据此以 2101 故障。
+   // ------------------------------------------------------------------------
+   IF (#ActiveRun = 0) OR (#ActiveRun <> #RunID) OR NOT #RecipeValid THEN
+      #Invalid := TRUE; #ErrorCode := 1; RETURN;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 5) DN100 专属分支：
+   //    - 1330（吹扫）：直接 RETURN，不参与测量。
+   //    - 1340（合格退出收尾）：Ready=TRUE，主状态机据此完成合格判定。
+   //    - 410/420/430/431/432/437/820/910/920/930/931/932：PathOK 必须为真，
+   //      否则 Invalid(3)（路径不满足）。
+   // ------------------------------------------------------------------------
+   IF #IsDN100 THEN
+      IF #StepKey = 1330 THEN RETURN; END_IF;
+      IF #StepKey = 1340 THEN
+         #Ready := TRUE;
+         #LastCoil := #Field.CoilOn;
+         RETURN;
+      END_IF;
+      IF ((#StepKey = 410) OR (#StepKey = 420) OR (#StepKey = 430) OR
+         (#StepKey = 431) OR (#StepKey = 432) OR (#StepKey = 437) OR
+         (#StepKey = 820) OR (#StepKey = 910) OR (#StepKey = 920) OR (#StepKey = 930) OR
+         (#StepKey = 931) OR (#StepKey = 932)) AND NOT #Field.PathOK THEN
+         #Invalid := TRUE; #ErrorCode := 3; RETURN;
+      END_IF;
+   // ------------------------------------------------------------------------
+   // 6) 非 DN100 专属分支：
+   //    - 435..495（证明关闭/泄漏隔离）、610/620（低压重连）：不参与测量，
+   //      仅更新 LastCoil 后 RETURN（避免误判线圈边沿）。
+   //    - 1310..1340（退出隔离）：只有 1340 置 Ready=TRUE。
+   //    - 20/110..140（初始化/总管建立）：不参与测量，仅更新 LastCoil。
+   //    - 除 480（耐压）外，CapabilityOK && PathOK && EnvelopeOK 必须全真，
+   //      否则 Invalid(3)。
+   // ------------------------------------------------------------------------
+   ELSIF (#StepKey <> 480) AND (((#StepKey >= 435) AND (#StepKey <= 495)) OR (#StepKey = 610) OR (#StepKey = 620)) THEN
+      #LastCoil := #Field.CoilOn;
+      RETURN;
+   END_IF;
+   IF NOT #IsDN100 AND (#StepKey >= 1310) AND (#StepKey <= 1340) THEN
+      #Ready := (#StepKey = 1340);
+      #LastCoil := #Field.CoilOn;
+      RETURN;
+   END_IF;
+   IF NOT #IsDN100 AND ((#StepKey = 20) OR ((#StepKey >= 110) AND (#StepKey <= 140))) THEN
+      #LastCoil := #Field.CoilOn;
+      RETURN;
+   END_IF;
+   IF NOT #IsDN100 AND (#StepKey <> 480) AND NOT (#Field.CapabilityOK AND #Field.PathOK AND #Field.EnvelopeOK) THEN
+      #Invalid := TRUE; #ErrorCode := 3; RETURN;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 7) 泄漏隔离步骤（518/520/1018/1020）前提：入口与隔离阀均关闭，
+   //    否则 Invalid(3)（路径不满足）。
+   // ------------------------------------------------------------------------
+   IF ((#StepKey = 518) OR (#StepKey = 520) OR (#StepKey = 1018) OR (#StepKey = 1020)) AND
+      NOT (#Field.LeakInletClosed AND #Field.LeakIsolationClosed) THEN
+      #Invalid := TRUE; #ErrorCode := 3; RETURN;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 8) 压力点样本有效性校验（DN100 或非 480 步骤）：
+   //    - Point 必须在 4..8 且 Sensor[Point].Good
+   //    - 非 DN100 时 Sensor[Point].Ms 不得超前 NowMs（防止未来时间戳）
+   //    - NewSample：Seq 变化即认为新样本，更新 LastSeq/LastSampleMs/LastPressure
+   //    - 时效性：样本年龄 (NowMs - 基准) 不得超过 SampleGapMs，
+   //      基准：DN100 用 Sensor.Ms，非 DN100 用 LastSampleMs
+   //    - 样本时间戳超前 NowMs -> Invalid(6)
+   // ------------------------------------------------------------------------
+   IF #IsDN100 OR (#StepKey <> 480) THEN
+      #Point := USINT_TO_INT(#Locked.PressurePoint);
+      IF (#Point < 4) OR (#Point > 8) OR NOT #Sensor[#Point].Good OR (NOT #IsDN100 AND (#Sensor[#Point].Ms > #NowMs)) THEN
+         #Invalid := TRUE; #ErrorCode := 5; RETURN;
+      END_IF;
+      #NewSample := (#Sensor[#Point].Seq <> #LastSeq);
+      IF #NewSample THEN
+         #LastSeq := #Sensor[#Point].Seq;
+         #LastSampleMs := #Sensor[#Point].Ms;
+         #LastPressure := #Sensor[#Point].Value;
+      END_IF;
+      // #SampleAgeBaseMs := SEL(G := #IsDN100, IN0 := #Sensor[#Point].Ms, IN1 := #LastSampleMs);
+      IF #LastSampleMs > #NowMs THEN
+         #Invalid := TRUE; #ErrorCode := 6; RETURN;
+      END_IF;
+      IF (#NowMs - #LastSampleMs) >
+         #Locked.SampleGapMs THEN
+
+         #Invalid := TRUE;
+         #ErrorCode := 6;
+         RETURN;
+
+      END_IF;
+      // IF (#NowMs - #SampleAgeBaseMs) > #Locked.SampleGapMs THEN
+      //    #Invalid := TRUE; #ErrorCode := 6; RETURN;
+      // END_IF;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 9) 耐压专用分支（StepKey=480）：
+   //    使用锁存的 ProofPoint，校验 ProofId 和 PressureUnit。
+   //    - 进入时记录 LastP8Seq，清 Proof.Count（DN100 同时清 Proof.Result）。
+   //    - 样本无效 -> Invalid(5)。
+   //    - 新样本（Seq 变化）且非 0：
+   //        * 若已有计数且样本时间戳早于窗口起始 -> Invalid(5)（时间倒序）。
+   //        * 否则更新 LastP8Seq，驱动 ProofWindow（Capture=首次, DurationMs=ProofMs,
+   //          Limit=ProofDropMax, Proof=TRUE）。
+   //        * 首次捕获时记录 StartTimeMs/StartPressure，Count=1。
+   //        * 窗口 Done 时记录 EndTimeMs/EndPressure/Limit/Drop，
+   //          Count=2，ProductFail=窗口 Failed，Result=2/1，Ready=TRUE。
+   //    - DN100 另更新 LastCoil。
+   // ------------------------------------------------------------------------
+   IF #StepKey = 480 THEN
+      #Point := USINT_TO_INT(#Locked.ProofPoint);
+      IF #Changed THEN
+         #LastP8Seq := #Sensor[#Point].Seq;
+         #Proof.Count := 0;
+         IF #IsDN100 THEN #Proof.Result := 0; END_IF;
+      END_IF;
+      IF NOT #Sensor[#Point].Good OR (#Sensor[#Point].Id <> #Locked.ProofId) OR (#Sensor[#Point].Unit <> #Locked.PressureUnit) OR (#Sensor[#Point].Ms > #NowMs) THEN
+         #Invalid := TRUE; #ErrorCode := 5;
+      ELSIF (#Sensor[#Point].Seq <> UDINT#0) AND (#Sensor[#Point].Seq <> #LastP8Seq) THEN
+         IF (#Proof.Count <> 0) AND (#Sensor[#Point].Ms < #Proof.StartTimeMs) THEN
+            #Invalid := TRUE; #ErrorCode := 5;
+         ELSE
+            #LastP8Seq := #Sensor[#Point].Seq;
+            #ProofWindow(Reset := FALSE, Capture := #Proof.Count = 0, NowMs := #NowMs, Pressure := #Sensor[#Point].Value,
+               DurationMs := #Locked.ProofMs, Limit := #Locked.ProofDropMax, Proof := TRUE);
+            IF #Proof.Count = 0 THEN
+               #Proof.StartTimeMs := #Sensor[#Point].Ms;
+               #Proof.StartPressure := #ProofWindow.StartPressure;
+               #Proof.Count := 1;
+            END_IF;
+            IF #ProofWindow.Done THEN
+               #Proof.EndTimeMs := #Sensor[#Point].Ms;
+               #Proof.EndPressure := #ProofWindow.EndPressure;
+               #Proof.Limit := #Locked.ProofDropMax;
+               #Proof.Count := 2;
+               #Proof.Drop := #ProofWindow.Drop;
+               #ProductFail := #ProofWindow.Failed;
+               IF #ProductFail THEN #Proof.Result := 2; ELSE #Proof.Result := 1; END_IF;
+               #Ready := TRUE;
+            END_IF;
+         END_IF;
+      END_IF;
+      IF #IsDN100 THEN #LastCoil := #Field.CoilOn; END_IF;
+      RETURN;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 10) 进入新测量步骤：记录 EntryMs（SettleMs 基准）、清 Count、
+   //     记录 StartPressure（Low.Drop 基准）。
+   // ------------------------------------------------------------------------
+   IF #Changed THEN
+      #EntryMs := #NowMs;
+      #Count := 0;
+      #StartPressure := #LastPressure;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 11) 按 StepKey 执行测量步骤：
+   //     - 410/910（测量入口）：线圈由释放->吸合边沿即 Ready（DN100 用于启动泵）。
+   //     - 510/1010（测量出口）：线圈由吸合->释放边沿即 Ready（DN100 用于停泵）。
+   //     - 其余步骤：
+   //         CurrentReady = StableOK && StartConditionsOK；
+   //         320/820 只看 StableOK；
+   //         1020 看 LeakInletClosed && LeakIsolationClosed。
+   //         采样计数：CurrentReady && NewSample && 已过 SettleMs 时 Count++。
+   //         - 320/420/430/820/920/930：Count >= SampleCount 即 Ready。
+   //         - 518/1018：NewSample 即 Ready（单样本确认）。
+   //         - 520：驱动 LeakWindow（HighLeakMs, HighDropMax），
+   //                持续更新 High 摘要，Done 时 Ready=TRUE 并判 Result。
+   //         - 1020：持续更新 Low 摘要（Drop=StartPressure-LastPressure），
+   //                超时 LowLeakMs 后校验 Count>=SampleCount（否则 Invalid(6)），
+   //                Ready=TRUE 并判 Result。
+   //         - 1340：Ready=TRUE（合格收尾）。
+   //         - 其他：Ready=CurrentReady。
+   // ------------------------------------------------------------------------
+   IF (#StepKey = 410) OR (#StepKey = 910) THEN
+      IF NOT #LastCoil AND #Field.CoilOn THEN #Ready := TRUE; END_IF;
+   ELSIF (#StepKey = 510) OR (#StepKey = 1010) THEN
+      IF #LastCoil AND NOT #Field.CoilOn THEN #Ready := TRUE; END_IF;
+   ELSE
+      #CurrentReady := #Field.StableOK AND #Field.StartConditionsOK;
+      IF (#StepKey = 320) OR (#StepKey = 820) THEN #CurrentReady := #Field.StableOK; END_IF;
+      IF #StepKey = 1020 THEN #CurrentReady := #Field.LeakInletClosed AND #Field.LeakIsolationClosed; END_IF;
+      
+      IF (#StepKey <> 520) AND (#StepKey <> 1020) THEN
+         IF #CurrentReady AND #NewSample AND (#NowMs - #EntryMs >= #Locked.SettleMs) THEN
+            IF #Count < USINT#255 THEN
+               #Count := #Count + USINT#1;
+            END_IF;
+         END_IF;
+      END_IF;
+
+      // IF #CurrentReady AND #NewSample AND (#NowMs - #EntryMs >= #Locked.SettleMs) THEN #Count := #Count + USINT#1; END_IF;
+      IF (#StepKey = 320) OR (#StepKey = 420) OR (#StepKey = 430) OR
+         (#StepKey = 820) OR (#StepKey = 920) OR (#StepKey = 930) THEN
+         #Ready := (#Count >= #Locked.SampleCount);
+      ELSIF (#StepKey = 518) OR (#StepKey = 1018) THEN
+         #Ready := #NewSample;
+      ELSIF (#StepKey = 520) OR (#StepKey = 1020) THEN
+         // ==========================================
+         // 高压、低压泄漏统一测量
+         // ==========================================
+         IF #Changed THEN
+            #LeakCaptured := FALSE;
+            #LeakDone := FALSE;
+            #Count := USINT#0;
+
+            IF #StepKey = 520 THEN
+               #High.Result := USINT#0;
+            ELSE
+               #Low.Result := USINT#0;
+            END_IF;
+         END_IF;
+
+         // 仅使用新的有效压力采样
+         IF #NewSample AND
+            (#LastSampleMs >= #EntryMs) AND
+            NOT #LeakDone THEN
+
+            #LeakCapture := NOT #LeakCaptured;
+
+            IF #LeakCapture THEN
+               #LeakCaptured := TRUE;
+               #Count := USINT#1;
+            ELSE
+               IF #Count < USINT#255 THEN
+                  #Count := #Count + USINT#1;
+               END_IF;
+            END_IF;
+
+            // 保存高压测量结果
+            IF #StepKey = 520 THEN
+               #LeakLimit := #Locked.HighDropMax;
+               #HighLeakWindow(Reset := FALSE, Capture := #LeakCapture, NowMs := #LastSampleMs,
+                  Pressure := #LastPressure, DurationMs := #Locked.HighLeakMs, Limit := #LeakLimit, Proof := FALSE);
+               #LeakWindowDone := #HighLeakWindow.Done;
+               #LeakWindowFailed := #HighLeakWindow.Failed;
+               #High.StartTimeMs := #HighLeakWindow.StartMs;
+               #High.StartPressure := #HighLeakWindow.StartPressure;
+               #High.EndPressure := #HighLeakWindow.EndPressure;
+               #High.Drop := #HighLeakWindow.Drop;
+               #High.Limit := #LeakLimit;
+               #High.Count := #Count;
+
+            // 保存低压测量结果
+            ELSE
+               #LeakLimit := #Locked.LowLimit;
+               #LowLeakWindow(Reset := FALSE, Capture := #LeakCapture, NowMs := #LastSampleMs,
+                  Pressure := #LastPressure, DurationMs := #Locked.LowLeakMs, Limit := #LeakLimit, Proof := FALSE);
+               #LeakWindowDone := #LowLeakWindow.Done;
+               #LeakWindowFailed := #LowLeakWindow.Failed;
+               #Low.StartTimeMs := #LowLeakWindow.StartMs;
+               #Low.StartPressure := #LowLeakWindow.StartPressure;
+               #Low.EndPressure := #LowLeakWindow.EndPressure;
+               #Low.Drop := #LowLeakWindow.Drop;
+               #Low.Limit := #LeakLimit;
+               #Low.Count := #Count;
+
+            END_IF;
+
+            // 测量时间到达
+            IF #LeakWindowDone THEN
+
+               // 检查有效采样数量
+               IF #Count < #Locked.SampleCount THEN
+                  #Invalid := TRUE;
+                  #ErrorCode := 6;
+                  RETURN;
+               END_IF;
+
+               #LeakDone := TRUE;
+               #Ready := TRUE;
+               #ProductFail := #LeakWindowFailed;
+
+               IF #StepKey = 520 THEN
+
+                  #High.EndTimeMs := #LastSampleMs;
+
+                  IF #ProductFail THEN
+                     #High.Result := USINT#2;
+                  ELSE
+                     #High.Result := USINT#1;
+                  END_IF;
+
+               ELSE
+
+                  #Low.EndTimeMs := #LastSampleMs;
+
+                  IF #ProductFail THEN
+                     #Low.Result := USINT#2;
+                  ELSE
+                     #Low.Result := USINT#1;
+                  END_IF;
+
+               END_IF;
+
+            END_IF;
+
+         END_IF;
+      // ELSIF #StepKey = 520 THEN
+      //    #LeakWindow(Capture := #Changed, NowMs := #NowMs, Pressure := #LastPressure,
+      //       DurationMs := #Locked.HighLeakMs, Limit := #Locked.HighDropMax, Proof := FALSE);
+      //    #High.StartTimeMs := #LeakWindow.StartMs; #High.StartPressure := #LeakWindow.StartPressure;
+      //    #High.EndPressure := #LeakWindow.EndPressure; #High.Drop := #LeakWindow.Drop;
+      //    #High.Limit := #Locked.HighDropMax; #High.Count := #Count;
+      //    IF #LeakWindow.Done THEN
+      //       #Ready := TRUE; #High.EndTimeMs := #NowMs;
+      //       IF #LeakWindow.Failed THEN #High.Result := 2; #ProductFail := TRUE; ELSE #High.Result := 1; END_IF;
+      //    END_IF;
+      // ELSIF #StepKey = 1020 THEN
+      //    #Low.StartTimeMs := #EntryMs; #Low.StartPressure := #StartPressure;
+      //    #Low.EndPressure := #LastPressure; #Low.Drop := #StartPressure - #LastPressure;
+      //    #Low.Limit := #Locked.LowLimit; #Low.Count := #Count;
+      //    IF (#NowMs - #EntryMs) >= #Locked.LowLeakMs THEN
+      //       IF #Count < #Locked.SampleCount THEN
+      //          #Invalid := TRUE; #ErrorCode := 6; RETURN;
+      //       END_IF;
+      //       #Ready := TRUE; #Low.EndTimeMs := #NowMs;
+      //       IF #Low.Drop > #Low.Limit THEN #Low.Result := 2; #ProductFail := TRUE; ELSE #Low.Result := 1; END_IF;
+      //    END_IF;
+      ELSIF #StepKey = 1340 THEN
+         #Ready := TRUE;
+      ELSE
+         #Ready := #CurrentReady;
+      END_IF;
+   END_IF;
+
+   // ------------------------------------------------------------------------
+   // 12) 更新线圈基准（供下一扫描边沿判定使用）
+   // ------------------------------------------------------------------------
+   #LastCoil := #Field.CoilOn;
+END_FUNCTION_BLOCK

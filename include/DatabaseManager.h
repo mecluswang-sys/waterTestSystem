@@ -7,6 +7,7 @@
 #define WATERTEST_DATABASE_MANAGER_H
 
 #include "DeviceTypes.h"
+#include <QByteArray>
 #include <QSqlDatabase>
 #include <QString>
 #include <memory>
@@ -24,6 +25,7 @@ namespace WaterTest
         QString batchNumber;
         QString operatorId;
         QString recipeId;
+        QString productModel;
         QString recipeVersion;
         QString status = QStringLiteral("RUNNING");
         qint64 startedAtMs = 0;
@@ -46,6 +48,27 @@ namespace WaterTest
         QString resultDataJson = QStringLiteral("{}");
         QString failureCode;
         QString message;
+    };
+
+    struct TestRecipeRecord
+    {
+        QString model;
+        QString recipeVersion;
+        double highPressure = 0.0;
+        double lowPressure = 0.0;
+        double holdPressure = 0.0;
+        double leakLimit = 0.0;
+    };
+
+    struct OverviewSnapshotRecord
+    {
+        qint64 receivedAtMs = 0;
+        quint32 revision = 0;
+        quint32 runId = 0;
+        int autoState = 0;
+        int autoSubStep = 0;
+        int autoResult = 0;
+        QByteArray snapshot;
     };
 
     /**
@@ -117,6 +140,10 @@ namespace WaterTest
             const std::vector<ElectricValve> &valves,
             const std::vector<FrequencyPump> &pumps);
 
+        bool saveOverviewSnapshot(const QByteArray &snapshot, qint64 receivedAtMs,
+                                  quint32 revision, quint32 runId, int autoState,
+                                  int autoSubStep, int autoResult);
+
         bool createTestRun(const TestRunRecord &record);
         bool saveTestStage(const TestStageRecord &record);
         bool finishTestRun(const QString &runId, const QString &status,
@@ -125,7 +152,19 @@ namespace WaterTest
                            const QString &cvUnit = QString(),
                            const QString &cvAlgorithmVersion = QString());
         bool queryTestRun(const QString &runId, TestRunRecord &record);
+        std::vector<TestRunRecord> queryTestRuns(int limit = 50, const QString &line = QString(),
+                                                 const QString &productModel = QString());
+        std::vector<QString> queryTestRunProductModels(const QString &line = QString());
         std::vector<TestStageRecord> queryTestStages(const QString &runId);
+        bool saveTestRecipe(const TestRecipeRecord &recipe);
+        std::vector<TestRecipeRecord> queryTestRecipes();
+        bool queryTestRecipe(const QString &model, TestRecipeRecord &recipe);
+        bool saveLifetimeCount(const QString &line, const QString &productModel, quint32 openCount);
+        bool queryLifetimeCount(const QString &line, const QString &productModel, QVariant &openCount);
+        bool createLifetimeJob(const QString &line, const QString &productModel, quint32 &jobId);
+        bool recordLifetimeJobCount(const QString &line, quint32 jobId, quint32 openCount);
+        std::vector<OverviewSnapshotRecord> queryOverviewSnapshots(
+            quint32 runId, qint64 startTimeMs, qint64 endTimeMs);
 
         // ========== 数据查询接口 ==========
 
@@ -162,15 +201,16 @@ namespace WaterTest
          */
         struct DatabaseStats
         {
-            int64_t totalRecords;      // 总记录数
-            int64_t pressureRecords;   // 压力传感器记录数
-            int64_t flowRecords;       // 流量计记录数
-            int64_t valveRecords;      // 阀门记录数
-            int64_t pumpRecords;       // 泵记录数
-            int64_t alarmRecords;      // 报警记录数
-            int64_t testRunRecords;    // 单件测试作业数
-            int64_t testStageRecords;  // 单件测试阶段结果数
-            int64_t databaseSizeBytes; // 数据库文件大小（字节）
+            int64_t totalRecords;            // 总记录数
+            int64_t pressureRecords;         // 压力传感器记录数
+            int64_t flowRecords;             // 流量计记录数
+            int64_t valveRecords;            // 阀门记录数
+            int64_t pumpRecords;             // 泵记录数
+            int64_t alarmRecords;            // 报警记录数
+            int64_t testRunRecords;          // 单件测试作业数
+            int64_t testStageRecords;        // 单件测试阶段结果数
+            int64_t overviewSnapshotRecords; // PC 接收的 PLC 完整趋势快照数
+            int64_t databaseSizeBytes;       // 数据库文件大小（字节）
         };
 
         DatabaseStats getStatistics();

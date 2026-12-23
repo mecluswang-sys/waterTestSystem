@@ -5,6 +5,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QVariant>
+#include <QDateTime>
 #include <cmath>
 
 namespace WaterTest
@@ -56,6 +57,17 @@ namespace WaterTest
             const QStringList statements = {
                 QStringLiteral("PRAGMA foreign_keys = ON"),
                 QStringLiteral(R"(
+                    CREATE TABLE IF NOT EXISTS test_recipes (
+                        model TEXT PRIMARY KEY NOT NULL CHECK(model IN ('DN25', 'DN50', 'DN100')),
+                        recipe_version TEXT NOT NULL,
+                        high_pressure REAL NOT NULL,
+                        low_pressure REAL NOT NULL,
+                        hold_pressure REAL NOT NULL,
+                        leak_limit REAL NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    )
+                )"),
+                QStringLiteral(R"(
                     CREATE TABLE IF NOT EXISTS test_runs (
                         id TEXT PRIMARY KEY NOT NULL,
                         model TEXT NOT NULL CHECK(model IN ('DN25', 'DN50', 'DN100')),
@@ -64,6 +76,7 @@ namespace WaterTest
                         batch_number TEXT NOT NULL DEFAULT '',
                         operator_id TEXT NOT NULL DEFAULT '',
                         recipe_id TEXT NOT NULL DEFAULT '',
+                        product_model TEXT NOT NULL DEFAULT '',
                         recipe_version TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL CHECK(status IN ('RUNNING', 'PASS', 'FAIL', 'ABORT', 'FAULT')),
                         started_at_ms INTEGER NOT NULL,
@@ -99,6 +112,24 @@ namespace WaterTest
                               (started_at_ms IS NOT NULL AND ended_at_ms >= started_at_ms))
                     )
                 )"),
+                QStringLiteral(R"(
+                    CREATE TABLE IF NOT EXISTS lifetime_counts (
+                        line TEXT NOT NULL,
+                        product_model TEXT NOT NULL,
+                        open_count INTEGER NOT NULL,
+                        PRIMARY KEY(line, product_model)
+                    )
+                )"),
+                QStringLiteral(R"(
+                    CREATE TABLE IF NOT EXISTS lifetime_jobs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id BETWEEN 1 AND 4294967295),
+                        line TEXT NOT NULL,
+                        product_model TEXT NOT NULL,
+                        open_count INTEGER
+                    )
+                )"),
+                QStringLiteral("CREATE INDEX IF NOT EXISTS idx_lifetime_jobs_model "
+                               "ON lifetime_jobs(line, product_model, id DESC) WHERE open_count IS NOT NULL"),
                 QStringLiteral("CREATE INDEX IF NOT EXISTS idx_test_runs_started ON test_runs(started_at_ms DESC)"),
                 QStringLiteral("CREATE UNIQUE INDEX IF NOT EXISTS idx_test_runs_one_active "
                                "ON test_runs(status) WHERE status = 'RUNNING'"),
@@ -114,8 +145,176 @@ namespace WaterTest
                     return false;
                 }
             }
+            QSqlQuery columns(database);
+            if (!columns.exec(QStringLiteral("PRAGMA table_info(test_runs)")))
+            {
+                lastError = "检查测试记录结构失败: " + columns.lastError().text().toStdString();
+                return false;
+            }
+            bool hasProductModel = false;
+            while (columns.next())
+                hasProductModel = hasProductModel || columns.value(1).toString() == QStringLiteral("product_model");
+            if (!hasProductModel)
+            {
+                QSqlQuery migration(database);
+                if (!migration.exec(QStringLiteral("ALTER TABLE test_runs ADD COLUMN product_model TEXT NOT NULL DEFAULT ''")))
+                {
+                    lastError = "升级测试记录结构失败: " + migration.lastError().text().toStdString();
+                    return false;
+                }
+            }
             return true;
         }
+    }
+
+    bool DatabaseManager::saveLifetimeCount(const QString &line, const QString &productModel, quint32 openCount)
+    {
+        QSqlQuery query(m_database);
+        query.prepare(R"(
+            INSERT INTO lifetime_counts (line, product_model, open_count) VALUES (?, ?, ?)
+            ON CONFLICT(line, product_model) DO UPDATE SET open_count = excluded.open_count
+        )");
+        query.addBindValue(line);
+        query.addBindValue(productModel);
+        query.addBindValue(QVariant::fromValue(static_cast<qint64>(openCount)));
+        if (query.exec())
+            return true;
+        m_lastError = "保存寿命累计失败: " + query.lastError().text().toStdString();
+        return false;
+    }
+
+    bool DatabaseManager::queryLifetimeCount(const QString &line, const QString &productModel, QVariant &openCount)
+    {
+        openCount = QVariant();
+        QSqlQuery query(m_database);
+        query.prepare(R"(
+            SELECT COALESCE(
+                (SELECT open_count FROM lifetime_jobs WHERE line = :line AND product_model = :model
+                 AND open_count IS NOT NULL ORDER BY id DESC LIMIT 1),
+                (SELECT open_count FROM lifetime_counts WHERE line = :line AND product_model = :model)
+            )
+        )");
+        query.bindValue(QStringLiteral(":line"), line);
+        query.bindValue(QStringLiteral(":model"), productModel);
+        if (query.exec())
+        {
+            if (query.next() && !query.isNull(0))
+                openCount = query.value(0);
+            if (!query.lastError().isValid())
+                return true;
+        }
+        m_lastError = "读取寿命累计失败: " + query.lastError().text().toStdString();
+        return false;
+    }
+
+    bool DatabaseManager::createLifetimeJob(const QString &line, const QString &productModel, quint32 &jobId)
+    {
+        jobId = 0;
+        QSqlQuery query(m_database);
+        query.prepare(QStringLiteral("INSERT INTO lifetime_jobs (line, product_model) VALUES (?, ?)"));
+        query.addBindValue(line);
+        query.addBindValue(productModel);
+        if (query.exec())
+        {
+            jobId = query.lastInsertId().toUInt();
+            return jobId != 0;
+        }
+        m_lastError = "创建寿命作业失败: " + query.lastError().text().toStdString();
+        return false;
+    }
+
+    bool DatabaseManager::recordLifetimeJobCount(const QString &line, quint32 jobId, quint32 openCount)
+    {
+        QSqlQuery query(m_database);
+        query.prepare(R"(
+            UPDATE lifetime_jobs
+            SET open_count = MAX(COALESCE(open_count, :count), :count)
+            WHERE id = :job AND line = :line
+        )");
+        query.bindValue(QStringLiteral(":count"), static_cast<qint64>(openCount));
+        query.bindValue(QStringLiteral(":job"), static_cast<qint64>(jobId));
+        query.bindValue(QStringLiteral(":line"), line);
+        if (!query.exec())
+        {
+            m_lastError = "保存寿命作业累计失败: " + query.lastError().text().toStdString();
+            return false;
+        }
+        if (query.numRowsAffected() == 1)
+            return true;
+        m_lastError = "回传的寿命作业号不属于该产线";
+        return false;
+    }
+
+    bool DatabaseManager::saveTestRecipe(const TestRecipeRecord &recipe)
+    {
+        if (!isTestModel(recipe.model) || recipe.recipeVersion.trimmed().isEmpty() ||
+            !std::isfinite(recipe.highPressure) || !std::isfinite(recipe.lowPressure) ||
+            !std::isfinite(recipe.holdPressure) || !std::isfinite(recipe.leakLimit))
+        {
+            m_lastError = "保存配方失败：型号、版本或数值无效";
+            return false;
+        }
+
+        QSqlQuery query(m_database);
+        query.prepare(R"(
+            INSERT INTO test_recipes
+            (model, recipe_version, high_pressure, low_pressure, hold_pressure, leak_limit, updated_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(model) DO UPDATE SET
+                recipe_version = excluded.recipe_version,
+                high_pressure = excluded.high_pressure,
+                low_pressure = excluded.low_pressure,
+                hold_pressure = excluded.hold_pressure,
+                leak_limit = excluded.leak_limit,
+                updated_at_ms = excluded.updated_at_ms
+        )");
+        query.addBindValue(recipe.model);
+        query.addBindValue(recipe.recipeVersion);
+        query.addBindValue(recipe.highPressure);
+        query.addBindValue(recipe.lowPressure);
+        query.addBindValue(recipe.holdPressure);
+        query.addBindValue(recipe.leakLimit);
+        query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+        if (!query.exec())
+        {
+            m_lastError = "保存配方失败: " + query.lastError().text().toStdString();
+            return false;
+        }
+        return true;
+    }
+
+    std::vector<TestRecipeRecord> DatabaseManager::queryTestRecipes()
+    {
+        std::vector<TestRecipeRecord> recipes;
+        QSqlQuery query(m_database);
+        if (!query.exec("SELECT model, recipe_version, high_pressure, low_pressure, hold_pressure, leak_limit FROM test_recipes ORDER BY model"))
+        {
+            m_lastError = "查询配方失败: " + query.lastError().text().toStdString();
+            return recipes;
+        }
+        while (query.next())
+        {
+            recipes.push_back({query.value(0).toString(), query.value(1).toString(),
+                               query.value(2).toDouble(), query.value(3).toDouble(),
+                               query.value(4).toDouble(), query.value(5).toDouble()});
+        }
+        return recipes;
+    }
+
+    bool DatabaseManager::queryTestRecipe(const QString &model, TestRecipeRecord &recipe)
+    {
+        QSqlQuery query(m_database);
+        query.prepare("SELECT model, recipe_version, high_pressure, low_pressure, hold_pressure, leak_limit FROM test_recipes WHERE model = ?");
+        query.addBindValue(model);
+        if (!query.exec() || !query.next())
+        {
+            m_lastError = "未找到型号配方";
+            return false;
+        }
+        recipe = {query.value(0).toString(), query.value(1).toString(),
+                  query.value(2).toDouble(), query.value(3).toDouble(),
+                  query.value(4).toDouble(), query.value(5).toDouble()};
+        return true;
     }
 
     bool DatabaseManager::createTestRun(const TestRunRecord &record)
@@ -133,8 +332,8 @@ namespace WaterTest
         query.prepare(R"(
             INSERT INTO test_runs
             (id, model, fixture_id, serial_number, batch_number, operator_id,
-             recipe_id, recipe_version, status, started_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             recipe_id, recipe_version, status, started_at_ms, product_model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         )");
         query.addBindValue(record.id);
         query.addBindValue(record.model);
@@ -146,6 +345,7 @@ namespace WaterTest
         query.addBindValue(record.recipeVersion.isNull() ? QStringLiteral("") : record.recipeVersion);
         query.addBindValue(record.status);
         query.addBindValue(record.startedAtMs);
+        query.addBindValue(record.productModel.isNull() ? QStringLiteral("") : record.productModel);
         if (!query.exec())
         {
             m_lastError = "创建测试作业失败: " + query.lastError().text().toStdString();
@@ -257,7 +457,7 @@ namespace WaterTest
         query.prepare(R"(
             SELECT id, model, fixture_id, serial_number, batch_number, operator_id,
                    recipe_id, recipe_version, status, started_at_ms, ended_at_ms,
-                   summary, cv_value, cv_unit, cv_algorithm_version
+                   summary, cv_value, cv_unit, cv_algorithm_version, product_model
             FROM test_runs WHERE id = ?
         )");
         query.addBindValue(runId);
@@ -285,7 +485,54 @@ namespace WaterTest
         record.cvValue = query.value(12).toDouble();
         record.cvUnit = query.value(13).toString();
         record.cvAlgorithmVersion = query.value(14).toString();
+        record.productModel = query.value(15).toString();
         return true;
+    }
+
+    std::vector<TestRunRecord> DatabaseManager::queryTestRuns(int limit, const QString &line, const QString &productModel)
+    {
+        std::vector<TestRunRecord> result;
+        QSqlQuery query(m_database);
+        query.prepare("SELECT id FROM test_runs WHERE (? = '' OR model = ?) "
+                      "AND (? = '' OR product_model = ?) ORDER BY started_at_ms DESC LIMIT ?");
+        const QString lineFilter = line.isNull() ? QStringLiteral("") : line;
+        const QString modelFilter = productModel.isNull() ? QStringLiteral("") : productModel;
+        query.addBindValue(lineFilter);
+        query.addBindValue(lineFilter);
+        query.addBindValue(modelFilter);
+        query.addBindValue(modelFilter);
+        query.addBindValue(limit > 0 ? limit : 50);
+        if (!query.exec())
+        {
+            m_lastError = "查询测试作业列表失败: " + query.lastError().text().toStdString();
+            return result;
+        }
+        while (query.next())
+        {
+            TestRunRecord record;
+            if (queryTestRun(query.value(0).toString(), record))
+                result.push_back(std::move(record));
+        }
+        return result;
+    }
+
+    std::vector<QString> DatabaseManager::queryTestRunProductModels(const QString &line)
+    {
+        std::vector<QString> result;
+        QSqlQuery query(m_database);
+        query.prepare("SELECT DISTINCT product_model FROM test_runs WHERE product_model <> '' "
+                      "AND (? = '' OR model = ?) ORDER BY product_model");
+        const QString lineFilter = line.isNull() ? QStringLiteral("") : line;
+        query.addBindValue(lineFilter);
+        query.addBindValue(lineFilter);
+        if (!query.exec())
+        {
+            m_lastError = "查询测试记录产品型号失败: " + query.lastError().text().toStdString();
+            return result;
+        }
+        while (query.next())
+            result.push_back(query.value(0).toString());
+        return result;
     }
 
     std::vector<TestStageRecord> DatabaseManager::queryTestStages(const QString &runId)

@@ -1,5 +1,7 @@
 # DN25 Unified 主画面与数据对接
 
+> 本文第 4、5、6 节保留旧版序号协议资料，已不适用于当前 HMI SCL。当前接口、命令表和联调边界以 [DN25 HMI 精简命令](DN25_HMI精简命令.md) 为准；旧版 `RequestSeq`、`ManualPermit` 等字段不能再绑定。
+
 ## 1. 实施边界
 
 适用：TIA Portal V20、WinCC Unified、DN25 夹装台 HMI。系统共 3 个 HMI，每个夹装台各安装 1 个，通过 PROFINET 连接 PLC；本文件只描述 DN25 这一台，DN50/DN100 应使用各自设备和管路映射，不能直接复制 DN25 地址。订货号 `6AV2123-3KB32-0AW0` 对应 MTP1000 Unified Basic，不是经典 KTP Basic/Comfort 面板。组态时按完整订货号选择设备，设备版本及画布尺寸以 TIA 设备属性为准。
@@ -27,9 +29,9 @@ S6 -> P4 -> S7 -> P5 -> T2 -> 温度21 -> 流量25
 | --- | --- | --- |
 | T2 | `RegValve[0]` | `AO_Command_pct[1]`，`AO_Raw_1`，QW98 |
 | T3 | `RegValve[1]` | `AO_Command_pct[2]`，`AO_Raw_2`，QW100 |
-| S6 | `BallValve[1]` | 球阀控制/反馈索引 6 |
-| S7 | `BallValve[2]` | 球阀控制/反馈索引 7 |
-| S8 | `BallValve[3]` | 球阀控制/反馈索引 8 |
+| S6 | `DB_WTS_SR40_ValveFeedback.Data.ValveState[6]` | 球阀控制/反馈索引 6 |
+| S7 | `DB_WTS_SR40_ValveFeedback.Data.ValveState[7]` | 球阀控制/反馈索引 7 |
+| S8 | `DB_WTS_SR40_ValveFeedback.Data.ValveState[8]` | 球阀控制/反馈索引 8 |
 
 建议直接在已有管线图上配置设备数值和状态。顶部保留 PLC 通信、手动许可、请求结果；阀门点击后打开操作弹窗；底部放活动报警。无需重新建立另一套总览首页。
 
@@ -61,7 +63,7 @@ S6 -> P4 -> S7 -> P5 -> T2 -> 温度21 -> 流量25
 
 ## 3. 显示变量绑定
 
-以下 `E` 仅是文档缩写，代表完整 PLC 符号 `"DB_WTS_Engineering_DN25".Data`，不是要在 PLC 中新建的变量。
+以下 `E` 仅是文档缩写，代表完整 PLC 符号 `"DB_WTS_Engineering".Branch[1]`，不是要在 PLC 中新建的变量。
 
 | 建议 HMI 名称 | PLC 符号（E 展开后使用） | 类型 | 显示单位 |
 | --- | --- | --- | --- |
@@ -76,11 +78,11 @@ S6 -> P4 -> S7 -> P5 -> T2 -> 温度21 -> 流量25
 | DN25_T2_Position | `E.RegValve[0].Position_pct` | Real | % |
 | DN25_T3_Command | `E.RegValve[1].Command_pct` | Real | % |
 | DN25_T3_Position | `E.RegValve[1].Position_pct` | Real | % |
-| DN25_S6_State | `E.BallValve[1].State` | USInt | 文本列表 |
-| DN25_S7_State | `E.BallValve[2].State` | USInt | 文本列表 |
-| DN25_S8_State | `E.BallValve[3].State` | USInt | 文本列表 |
+| DN25_S6_State | `DB_WTS_SR40_ValveFeedback.Data.ValveState[6]` | USInt | 文本列表 |
+| DN25_S7_State | `DB_WTS_SR40_ValveFeedback.Data.ValveState[7]` | USInt | 文本列表 |
+| DN25_S8_State | `DB_WTS_SR40_ValveFeedback.Data.ValveState[8]` | USInt | 文本列表 |
 
-为每个压力、温度、流量对象再绑定同一结构中的 `.Valid`（Bool）和 `.ErrorCode`（USInt）。例如 P4 完整有效位是 `"DB_WTS_Engineering_DN25".Data.Pressure[1].Valid`。
+为每个压力、温度、流量对象再绑定同一结构中的 `.Valid`（Bool）和 `.ErrorCode`（USInt）。例如 P4 完整有效位是 `"DB_WTS_Engineering".Branch[1].Pressure[1].Valid`。
 
 为每个调压阀绑定 `.CommandValid`、`.PositionValid`（Bool）；为球阀绑定 `.Valid`（Bool）。设定值有效和反馈值有效必须分别处理。
 
@@ -177,7 +179,7 @@ HMI 变量通过 PLC 符号选择器建立，类型由 TIA 匹配，不手填猜
 -> FB_WTS_EngineeringData 实例
 ```
 
-在 TIA 中调用新 FB 时自动生成实例 DB，例如 `FB_WTS_HMI_DN25_DB`。`ManualPermit` 必须接入 PLC 实际计算结果，初次联调保持 FALSE。FB 实例状态和请求 DB 不设保持，避免 PLC 重启恢复未完成命令。
+在 TIA 中调用新 FB时自动生成实例 DB，例如 `FB_WTS_HMI_DN25_DB`。`ManualPermit` 必须接入 PLC 实际计算结果，初次联调保持 FALSE。FB 实例状态和请求 DB 不设保持，避免 PLC 重启恢复未完成命令。
 
 许可至少应覆盖：DN25 手动模式、HMI 已获独占控制权、自动流程不占用、现场安全及工艺联锁允许。若现场要求通信丢失撤销控制权，还必须由 PLC 实现经过验证的心跳超时；本适配器不自行检测 HMI 断线，不能用 HMI 写入的单个位代替这些条件。
 
@@ -191,8 +193,7 @@ HMI 变量通过 PLC 符号选择器建立，类型由 TIA 匹配，不手填猜
 
 ## 6. 报警与联调
 
-工程数据 `ErrorCode`：0 正常；2 无新成功采集/本轮采集无效；3 超过固定 5 秒；4 字数不足；5 数据格式错误；6 单位不支持；7 流量计仪表报警。编号 1 当前未使用。
-
+工程数据 `ErrorCode`：0 正常；2 无新成功采集/本轮采集无效；3 超过采样新鲜度；4 字数不足；5 数据格式错误；6 单位不支持；7 流量计仪表报警（数据已成功读取时 `Valid=TRUE`）。测量值为 0 不代表无效。
 球阀 `FaultCode`：0 无故障；1 运动超时参数无效；2 限位冲突；3 非法命令；4 运行中反向；5 反馈无效；6 运动超时。统一报警确认与设备故障复位必须是不同操作。
 
 先在 PLCSIM 或执行器断开条件下验收：

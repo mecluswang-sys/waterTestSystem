@@ -1,7 +1,8 @@
 PLC 侧通讯系统总结 (Modbus RTU 转 S7-DB)
+
 1. 硬件配置 (Physical Layer)
     通信模块: SIMATIC S7-1200 + CB 1241 (RS485)
-    硬件标识符 (PORT): 269
+    PORT系统常量: "Local~CB_1241_(RS485)"
     通信参数:
         波特率: 9600 bps
         校验位: None (0)
@@ -20,12 +21,12 @@ PLC 侧通讯系统总结 (Modbus RTU 转 S7-DB)
 3. 数据存储结构 (Data Mapping)
     PLC 从传感器读取的数据以 Word (16-bit) 为单位，存放在 DB1 的连续字节空间中。
     C++ 侧解析时需严格遵循以下内存映射结构：
-    3.1. 寄存器与字节对齐映射Modbus 
+    3.1. 寄存器与字节对齐映射Modbus
     寄存器 (Register) 每一个占用 2 个字节 (Bytes)。
-    18 * 8 结构 (针对 Ind_P >= 8):
+    18 *8 结构 (针对 Ind_P >= 8):
     寄存器数量: 18 个 Word。总字节数: $18 \times 2 = 36$ Bytes。
     位空间: $18 \times 16 = 288$ Bits (即你提到的 $18 \times 8$ 对寄存器单元)。
-    起始偏移: DB1.DBX 119.0。17 * 8 结构 (针对 Ind_P == 9/10):
+    起始偏移: DB1.DBX 119.0。17* 8 结构 (针对 Ind_P == 9/10):
     寄存器数量: 17 个 Word。总字节数: $17 \times 2 = 34$ Bytes。位空间: $17 \times 16 = 272$ Bits。起始偏移: DB1.DBX 136.0 或 154.0。
 
 4. 上位机当前对接方式（2026-04）

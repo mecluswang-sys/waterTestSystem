@@ -1,14 +1,15 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$source = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_EngineeringData_TIA20.scl')
-$analog = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_RegValveAnalogIO_TIA20.scl')
-$engineeringSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_EngineeringData_TIA20.scl')
-$pollingSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_RS485_GroupPolling_TIA20.scl')
-$vfdManualSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_VFD_ManualAO_TIA20.scl')
+$sclRoot = Join-Path $root 'docs/PLC/SCL'
+$source = Get-Content -Raw (Join-Path $sclRoot 'WTS_EngineeringData_TIA20.scl')
+$analog = Get-Content -Raw (Join-Path $sclRoot 'WTS_RegValveAnalogIO_TIA20.scl')
+$engineeringSource = $source
+$pollingSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_RS485_GroupPolling_TIA20.scl')
+$vfdManualSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_VFD_ManualAO_TIA20.scl')
 $vfdManualGuide = Get-Content -Raw (Join-Path $root 'docs/PLC/DAM99压力变频器手动AO接入_TIA_V20.md')
-$valveFeedbackSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_SR40_ValveFeedback_TIA20.scl')
-$valveControlSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_SR40_ValveControl_TIA20.scl')
+$valveFeedbackSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_SR40_ValveFeedback_TIA20.scl')
+$valveControlSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_SR40_ValveControl_TIA20.scl')
 $singleValveBody = [regex]::Match($valveControlSource, '(?s)FUNCTION_BLOCK "FB_WTS_SR40_SingleValve".*?BEGIN(.*?)END_FUNCTION_BLOCK').Groups[1].Value
 $counter = @{ Value = 0 }
 
@@ -20,13 +21,6 @@ function Assert-Check([bool]$Condition, [string]$Message) {
 $valveDbBody = [regex]::Match($valveControlSource, '(?s)DATA_BLOCK "DB_WTS_SR40_ValveControl".*?BEGIN(.*?)END_DATA_BLOCK').Groups[1].Value
 foreach ($valveIndex in 1..15) {
     Assert-Check ($valveDbBody.Contains("Data.MoveTimeout[$valveIndex] := T#40s;")) "Valve $valveIndex defaults to 40 seconds in the data block"
-}
-foreach ($dbSourceFile in @('FB_WTS_PC_Overview.scl', 'FB_WTS_HMI_DN25.scl')) {
-    $dbSource = Get-Content -Raw (Join-Path $root "docs/PLC/archive/legacy-fb/$dbSourceFile")
-    $dbBody = [regex]::Match($dbSource, '(?s)DATA_BLOCK "DB_WTS_SR40_ValveControl".*?BEGIN(.*?)END_DATA_BLOCK').Groups[1].Value
-    foreach ($valveIndex in 1..15) {
-        Assert-Check ($dbBody.Contains("Data.MoveTimeout[$valveIndex] := T#40s;")) "$dbSourceFile valve $valveIndex defaults to 40 seconds"
-    }
 }
 Assert-Check (-not ($singleValveBody -match '#MoveTimeout\s*:=')) 'Single-valve FB does not overwrite the configured timeout'
 
@@ -107,11 +101,6 @@ foreach ($contract in @(
     Assert-Check ($valveFeedbackSource.Contains($contract)) "SR40 feedback decode contract: $contract"
 }
 $sr40ProfinetMap = Get-Content -Raw (Join-Path $root 'docs/PLC/SR40_PROFINET_SmartDevice_1212C映射.md')
-$sr40PutGetMap = Get-Content -Raw (Join-Path $root 'docs/PLC/archive/legacy-io/SR40_数字阀S7_PUT_GET映射.md')
-Assert-Check ($sr40PutGetMap.Contains('| S13 | DN100 | I16.0 | I16.1 | Q13.0 | Q13.1 |') -and
-    $sr40PutGetMap.Contains('| S14 | DN100 | I16.2 | I16.3 | Q13.2 | Q13.3 |') -and
-    $sr40PutGetMap.Contains('| S15 | DN100 | I16.4 | I16.5 | Q13.4 | Q13.5 |') -and
-    -not ($sr40PutGetMap -match '\| S1[3-5] \| DN100 \| I12\.')) 'SR40 S13-S15 feedback uses replacement I16 inputs'
 Assert-Check ($sr40ProfinetMap.Contains('| SMART_DI_3 | %IB71 | IB12（已损坏） |') -and
     $sr40ProfinetMap.Contains('| SMART_DI_4 | %IB72 | IB13（已损坏） |') -and
     $sr40ProfinetMap.Contains('| SMART_DI_5 | %IB73 | IB16 |') -and
@@ -180,11 +169,16 @@ Assert-Check ($source.Contains('#InputData.Raw[3] <= WORD#4')) 'Decimal place bo
 Assert-Check ($source.Contains('WORD_TO_INT(#InputData.Raw[4])')) 'Signed small-meter decode'
 Assert-Check ($source.Contains('#Data.UnitCode := WORD_TO_UINT(#InputData.Raw[15]);')) 'Flow unit register 105'
 Assert-Check ($source.Contains('#Data.NativeValue * #Gain + #Offset;')) 'Pressure calibration formula'
-foreach ($pair in @(@(0,1),@(2,3),@(4,5),@(8,9),@(10,11),@(12,13))) {
-    Assert-Check (($pair[0] -ne 6) -and ($pair[1] -ne 7)) 'Flow clear registers excluded'
+$flowHighWords = [ordered]@{ForwardTotal=0; ReverseTotal=2; NetTotal=4; NativeValue=8; Velocity_ms=10; Flow_pct=12}
+foreach ($field in $flowHighWords.Keys) {
+    $high = $flowHighWords[$field]
+    $low = $high + 1
+    $assign = [regex]::Escape(('#Data.{0} := "FC_WTS_RegisterFloat"(' -f $field))
+    $words = [regex]::Escape(('LowWord := #InputData.Raw[{0}], HighWord := #InputData.Raw[{1}], Valid => #FloatValid);' -f $low, $high))
+    $previous = if ($high -eq 0) { '' } else { '#FormatValid AND ' }
+    $check = [regex]::Escape(('#FormatValid := {0}#FloatValid AND (ABS(#Data.{1}) <= 1.0E20);' -f $previous, $field))
+    Assert-Check ($source -match ($assign + '\s*' + $words + '\s*' + $check)) "Flow field $field uses the expected register pair and validation"
 }
-Assert-Check ($source.Contains('#InputData.Raw[#Index * 2 + 3]')) 'Flow samples skip clear registers'
-Assert-Check ($source.Contains('#InputData.Raw[#Index * 2 + 2]')) 'Flow high-word offsets'
 foreach ($text in @('1: #RequiredWords := 17;', '2, 3: #RequiredWords := 7;', '4: #RequiredWords := 18;',
     '#Data.ErrorCode := 4;', '#Data.ErrorCode := 5;', '#Data.ErrorCode := 6;', '#Data.ErrorCode := 7;')) {
     Assert-Check ($source.Contains($text)) "Missing validation contract: $text"
@@ -210,10 +204,16 @@ Assert-Check ($analog.Contains('IOData.AI_Valid[#Index] := #AI_Valid[#Index];') 
     $analog.Contains('IOData.AI_Position_pct[#Index] := #AI_Position_pct[#Index];')) 'Analog feedback publishes position and validity per channel'
 Assert-Check ($source.Contains('#FC_WTS_RegValveEngineering.PositionValid := #InputData.AI_Valid[#ValveIndex];') -and
     $source.Contains('#FC_WTS_RegValveEngineering.Position_pct := #InputData.AI_Position_pct[#ValveIndex];')) 'Engineering feedback preserves channel index and validity'
-$pcOverviewSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_PC_Overview_TIA20.scl')
+$pcOverviewSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_PC_Overview_TIA20.scl')
 Assert-Check ($pcOverviewSource.Contains('#Offset := 240 + #Index * 12;') -and
     $pcOverviewSource.Contains('"FC_WTS_PC_PutReal"(Offset := #Offset + 4, Value := #RegValve.Position_pct);') -and
     $pcOverviewSource.Contains('"DB_WTS_PC_Overview".Buffer[#Offset + 9] := BOOL_TO_BYTE(#RegValve.PositionValid);')) 'PC bridge publishes each feedback value and validity'
+Assert-Check ($pcOverviewSource.Contains('Buffer[406] := BYTE#16#A5;') -and
+    $pcOverviewSource.Contains('Buffer[407] := BYTE#16#D1;') -and
+    $pcOverviewSource.Contains('FC_WTS_PC_PutDWord"(Offset := 408') -and
+    $pcOverviewSource.Contains('Buffer[412] := INT_TO_BYTE("DB_WTS_DN25_AutoTest".State);') -and
+    $pcOverviewSource.Contains('Buffer[413] := INT_TO_BYTE("DB_WTS_DN25_AutoTest".SubStep);') -and
+    $pcOverviewSource.Contains('Buffer[414] := INT_TO_BYTE("DB_WTS_DN25_AutoTest".Result);')) 'PC bridge publishes DN25 auto-test index only in read-only 406..415 range'
 $overviewUiSource = Get-Content -Raw (Join-Path $root 'src/gui/PipelineOverview.cpp')
 Assert-Check ($overviewUiSource.Contains('const int offset = 240 + (device.number - 1) * 12;') -and
     $overviewUiSource.Contains('const float position = overviewReal(raw + offset + 4);') -and
@@ -221,7 +221,7 @@ Assert-Check ($overviewUiSource.Contains('const int offset = 240 + (device.numbe
 foreach ($offset in @(5,8,11)) {
     Assert-Check ($source.Contains("ValveState[#Index + $offset]")) 'Ball valve group offset'
 }
-$hmiSource = Get-Content -Raw (Join-Path $root 'docs/PLC/WTS_HMI_DN25_TIA20.scl')
+$hmiSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_HMI_DN25_TIA20.scl')
 $hmiBody = [regex]::Match($hmiSource, '(?s)FUNCTION_BLOCK .*?\nBEGIN\s*(.*?)END_FUNCTION_BLOCK').Groups[1].Value
 Assert-Check ($hmiBody.Length -gt 0) 'DN25 HMI FB body exists'
 Assert-Check (-not ($hmiBody -match '%Q|SMART_DO|"AO_Raw_\d"|\.AOEnable\s*:=|\.ValvePermit\[.*?\]\s*:=')) 'HMI adapter does not write hardware or safety permits'
@@ -231,3 +231,15 @@ $hmiBody = $hmiBody -replace ':=', '__ASSIGN__' -replace '<>', '-ne' -replace '<
 $hmiBody = $hmiBody -replace '=', '-eq' -replace '<', '-lt' -replace '>', '-gt' -replace '__ASSIGN__', '='
 $hmiBody = $hmiBody -replace '\bAND\b', '-and' -replace '\bOR\b', '-or' -replace '\bNOT\b', '-not'
 $hmiBody = $hmiBody -replace '\bTRUE\b', '$true' -replace '\bFALSE\b', '$false'
+Assert-Check ($source.Contains('#Data.Valid := TRUE;')) 'Decoded zero and alarmed meter samples remain valid'
+Assert-Check ($source.Contains('IF #Data.EmptyPipeAlarm OR #Data.ExcitationAlarm THEN') -and
+    $source.Contains('#Data.ErrorCode := 7;')) 'Meter alarms only set diagnostic code after Valid is accepted'
+$overviewSource = $pcOverviewSource
+Assert-Check (-not [regex]::IsMatch($overviewSource, '(?s)IF #ControlModeChanged.*?PumpStartState\[#Index\] := FALSE;')) 'Mode handover must not stop pumps'
+Assert-Check ($overviewSource.Contains('IF NOT #PumpMappingValid OR #PumpInhibit THEN')) 'Pump stop remains tied to mapping or inhibit'
+$t1PressurePidSource = Get-Content -Raw (Join-Path $sclRoot 'WTS_T1_PressurePID_TIA20.scl')
+$ob1CallSource = Get-Content -Raw (Join-Path $sclRoot 'OB1调用代码.txt')
+Assert-Check ($t1PressurePidSource.Contains('FUNCTION_BLOCK "FB_WTS_T1_PressureInput"')) 'T1 pressure input selector is part of the T1 PID source'
+Assert-Check ($ob1CallSource.Contains('"FB_WTS_T1_PressureInput_DB"(') -and
+    $ob1CallSource.Contains('SelectedSampleCount => #PIDSelectedSampleCount') -and
+    -not $ob1CallSource.Contains('DB_WTS_PIDCompact_Offline')) 'OB1 passes selected pressure through TEMP variables without the obsolete offline DB'

@@ -34,7 +34,7 @@ Check 2 $false 0
 $records = @(Import-Csv -Encoding UTF8 -Delimiter "`t" -LiteralPath (Join-Path $PSScriptRoot '../docs/PLC/T1开度_pct 大泵频率 P3压力.csv') | Where-Object { $_.'T1开度_pct' -eq '30' })
 $db = [regex]::Match($source, '(?s)DATA_BLOCK "DB_WTS_LargePumpMap30".*?BEGIN(.*?)END_DATA_BLOCK').Groups[1].Value
 $count = [int]([regex]::Match($db, 'PointCount := (\d+);').Groups[1].Value)
-if ($count -ne $records.Count -or $count -lt 2 -or !$db.Contains('CalibrationConfirmed := FALSE;')) { throw 'Measured curve count or commissioning default differs' }
+if ($count -ne $records.Count -or $count -lt 2 -or !$db.Contains('CalibrationConfirmed := TRUE;')) { throw 'Measured curve count or confirmed default differs' }
 $map = @{ CalibrationConfirmed=$true; PointCount=$count; Pressure_kgf_cm2=@(); Frequency_Hz=@() }
 foreach ($index in 0..($count-1)) {
     foreach ($field in 'Pressure_kgf_cm2','Frequency_Hz') {

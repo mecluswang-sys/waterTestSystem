@@ -2,6 +2,8 @@
 
 # Build directories
 build/
+build-overview/
+archive/
 bin/
 lib/
 vcpkg_installed/
@@ -59,6 +61,11 @@ gui_preview*.html
 
 # Local tooling environment
 .conda_ppt/
+
+# Explicitly retained legacy snapshots
+!archive/legacy-gui-backups/*.bak
+!archive/legacy-gui-backups/*.bak2
+!archive/legacy-ui-previews/*.html
 
 # Configuration (keep template)
 # config/system.conf

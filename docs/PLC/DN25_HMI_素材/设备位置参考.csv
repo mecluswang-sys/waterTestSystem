@@ -1,0 +1,16 @@
+顺序,对象ID,显示名称,图元文件,左上X,左上Y,宽,高,备注
+1,P3,压感3,pressure.svg,48,136,60,54,总管压力
+2,S6,阀6,valve-unknown.svg,172,136,60,54,球阀未知状态
+3,P4,压感4,pressure.svg,296,136,60,54,DN25
+4,S7,阀7,valve-unknown.svg,420,136,60,54,球阀未知状态
+5,A1,气路电磁阀1,valve-unknown.svg,544,136,60,54,仅命令状态
+6,P5,压感5,pressure.svg,668,136,60,54,DN25
+7,T2,T2,regulator-unknown.svg,792,136,60,54,调压阀未知状态
+8,TEMP21,温感21,temperature.svg,916,136,60,54,摄氏温度
+9,FLOW25,流量计25,hmi-flowmeter.svg,916,281,60,54,第二行从右向左
+10,P6,压感6,pressure.svg,792,281,60,54,DN25
+11,P7,压感7,pressure.svg,668,281,60,54,DN25
+12,DN25,夹装台 DN25,bench.svg,544,281,60,54,仅命令状态
+13,P8,压感8,pressure.svg,420,281,60,54,DN25
+14,T3,T3,regulator-unknown.svg,296,281,60,54,调压阀未知状态
+15,S8,阀8,valve-unknown.svg,172,281,60,54,球阀未知状态

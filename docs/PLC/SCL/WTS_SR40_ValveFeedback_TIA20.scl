@@ -1,0 +1,165 @@
+﻿TYPE "UDT_WTS_SR40_ValveFeedback"
+// -----------------------------------------------------------------------------
+// UDT_WTS_SR40_ValveFeedback
+// -----------------------------------------------------------------------------
+// 用途：
+//   SR40 阀门反馈数据结构（Valve Feedback），用于保存 15 台阀门的位置反馈、
+//   状态字以及数据有效性标志。
+//
+// 数据来源：
+//   - OB1 将 SMART_DI_5 (%IB73, SR40 IB16) 复制到 DigitalStatus[3]，
+//     对应 S13..S15（本 FB 实际解码 1..15 号阀门）。
+//   - OB1 将 SMART_DI_6 (%IB74, SR40 IB17) 复制到 DigitalStatus[4]；
+//     本 FB 当前不解码该字节（保留扩展）。
+//
+// 位映射（每台阀门占 2 位：bit0 = OpenLimit，bit1 = CloseLimit）：
+//   DigitalStatus[0] -> Valve 1..4
+//   DigitalStatus[1] -> Valve 5..8
+//   DigitalStatus[2] -> Valve 9..12
+//   DigitalStatus[3] -> Valve 13..15（仅低 6 位有效）
+//
+// 说明：
+//   - ValveState 取值：0 = 无效/未就绪，1 = 中间位，2 = 关到位，3 = 开到位，
+//     4 = 开/关同时为 TRUE（冲突，数据无效）。
+//   - 当 SR40Ready = FALSE 时，所有阀门输出清零，ValveDataValid = FALSE。
+// -----------------------------------------------------------------------------
+VERSION : 0.1
+   STRUCT
+      SR40Ready       : BOOL;                       // SR40 通讯/设备健康就绪
+      ValveOpenLimit  : ARRAY[1..15] OF BOOL;       // 阀门开到位反馈
+      ValveCloseLimit : ARRAY[1..15] OF BOOL;       // 阀门关到位反馈
+      ValveState      : ARRAY[1..15] OF USINT;      // 阀门状态字（0..4）
+      ValveDataValid  : ARRAY[1..15] OF BOOL;       // 该阀门数据是否有效
+   END_STRUCT;
+END_TYPE
+
+DATA_BLOCK "DB_WTS_SR40_ValveFeedback"
+// -----------------------------------------------------------------------------
+// DB_WTS_SR40_ValveFeedback
+// -----------------------------------------------------------------------------
+// 用途：
+//   保存 SR40 阀门反馈的全局数据实例。
+//
+// 成员：
+//   - Data          : UDT_WTS_SR40_ValveFeedback 实例（对外输出数据）
+//   - DigitalStatus : 原始数字量输入状态字节（0..6），由 OB1 周期刷新；
+//                     本 FB 使用索引 0..3。
+//
+// 注意：
+//   - 该 DB 为非优化访问（S7_Optimized_Access := 'FALSE'），
+//     便于按绝对地址/符号方式访问。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   VAR
+      Data : "UDT_WTS_SR40_ValveFeedback";          // 阀门反馈输出数据
+      DigitalStatus : ARRAY[0..6] OF BYTE;          // 原始 DI 状态字节
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_WTS_SR40_ValveFeedback"
+// -----------------------------------------------------------------------------
+// FB_WTS_SR40_ValveFeedback
+// -----------------------------------------------------------------------------
+// 功能：
+//   解码 SR40 数字量输入字节中的 15 台阀门反馈（开到位/关到位），
+//   计算每台阀门的状态字与数据有效性。
+//
+// 输入：
+//   - DeviceHealthy : SR40 设备健康信号，直接映射到 SR40Ready。
+//   - DigitalStatus : 原始 DI 状态字节数组（使用 0..3）。
+//
+// 输出：
+//   - SR40Ready       : 设备就绪（= DeviceHealthy）。
+//   - ValveOpenLimit  : [1..15] 开到位反馈。
+//   - ValveCloseLimit : [1..15] 关到位反馈。
+//   - ValveState      : [1..15] 状态字：
+//                         0 = 未就绪/无效
+//                         1 = 中间位（开、关均未到位）
+//                         2 = 关到位
+//                         3 = 开到位
+//                         4 = 开/关同时为 TRUE（冲突，数据无效）
+//   - ValveDataValid  : [1..15] 数据有效性（冲突或未就绪时为 FALSE）。
+//
+// 处理逻辑：
+//   1) 将 SR40Ready 置为 DeviceHealthy。
+//   2) 对 1..15 号阀门循环：
+//      - 按 4 台阀门/字节计算字节索引与位偏移；
+//      - 每台阀门占 2 位：bit0 = Open，bit1 = Close；
+//      - 默认将输出清零；
+//      - 若 SR40Ready = TRUE，则写入开/关反馈并置 DataValid = TRUE，
+//        再根据开/关组合计算 ValveState；若开/关同时为 TRUE，
+//        则 State = 4 且 DataValid = FALSE。
+//
+// 注意：
+//   - DigitalStatus[4]（SMART_DI_6 / SR40 IB17）当前未解码，保留扩展。
+//   - 本 FB 为优化访问（S7_Optimized_Access := 'TRUE'）。
+// -----------------------------------------------------------------------------
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      DeviceHealthy : BOOL;                          // SR40 设备健康
+      DigitalStatus : ARRAY[0..6] OF BYTE;           // 原始 DI 状态字节
+   END_VAR
+   VAR_OUTPUT
+      SR40Ready       : BOOL;                        // 设备就绪
+      ValveOpenLimit  : ARRAY[1..15] OF BOOL;        // 开到位反馈
+      ValveCloseLimit : ARRAY[1..15] OF BOOL;        // 关到位反馈
+      ValveState      : ARRAY[1..15] OF USINT;       // 阀门状态字
+      ValveDataValid  : ARRAY[1..15] OF BOOL;        // 数据有效性
+   END_VAR
+   VAR_TEMP
+      Index       : INT;                             // 阀门循环索引 1..15
+      ByteIndex   : INT;                             // 当前阀门对应的字节索引
+      BitOffset   : INT;                             // 当前阀门在字节内的位偏移
+      StatusByte  : BYTE;                            // 移位后的临时状态字节
+      OpenBit     : BOOL;                            // 开到位临时位
+      CloseBit    : BOOL;                            // 关到位临时位
+   END_VAR
+BEGIN
+   // 设备健康直接作为 SR40 就绪信号
+   #SR40Ready := #DeviceHealthy;
+
+   // 逐台阀门解码反馈
+   FOR #Index := 1 TO 15 DO
+      // 每 4 台阀门共用一个状态字节
+      CASE #Index OF
+         1..4:  #ByteIndex := 0;
+         5..8:  #ByteIndex := 1;
+         9..12: #ByteIndex := 2;
+         ELSE   #ByteIndex := 3;   // 13..15
+      END_CASE;
+
+      // 每台阀门占 2 位：bit0 = Open，bit1 = Close
+      #BitOffset := ((#Index - 1) MOD 4) * 2;
+      #StatusByte := SHR(IN := #DigitalStatus[#ByteIndex], N := #BitOffset);
+      #OpenBit := (#StatusByte AND BYTE#16#01) <> BYTE#16#00;
+      #CloseBit := (#StatusByte AND BYTE#16#02) <> BYTE#16#00;
+
+      // 默认输出清零
+      #ValveOpenLimit[#Index] := FALSE;
+      #ValveCloseLimit[#Index] := FALSE;
+      #ValveDataValid[#Index] := FALSE;
+      #ValveState[#Index] := 0;
+
+      // 仅在 SR40 就绪时解码有效反馈
+      IF #SR40Ready THEN
+         #ValveOpenLimit[#Index] := #OpenBit;
+         #ValveCloseLimit[#Index] := #CloseBit;
+         #ValveDataValid[#Index] := TRUE;
+
+         // 状态判定：冲突 > 开到位 > 关到位 > 中间位
+         IF #OpenBit AND #CloseBit THEN
+            #ValveState[#Index] := 4;              // 开/关同时为 TRUE，冲突
+            #ValveDataValid[#Index] := FALSE;
+         ELSIF #OpenBit THEN
+            #ValveState[#Index] := 3;              // 开到位
+         ELSIF #CloseBit THEN
+            #ValveState[#Index] := 2;              // 关到位
+         ELSE
+            #ValveState[#Index] := 1;              // 中间位
+         END_IF;
+      END_IF;
+   END_FOR;
+END_FUNCTION_BLOCK

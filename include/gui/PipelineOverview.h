@@ -15,7 +15,12 @@ namespace WaterTest
         ~PipelineOverview() override;
 #ifdef WATERTEST_OVERVIEW_TEST
         void testUpdateImage(const QByteArray &data, bool ready);
+        void testDeferredSnapshot();
+        void testConnectionState(bool connected, const QString &message);
         QString testSensorDisplay(const std::string &key) const;
+        void testSetRecipe(const QString &model, double high, double low, double hold, double leak,
+                           const QString &line = QStringLiteral("DN25"));
+        static QStringList testRecipeFile(const QString &path);
 #endif
 
     private:
